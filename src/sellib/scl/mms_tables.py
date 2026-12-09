@@ -127,7 +127,7 @@ def is_enum_status(da) -> bool:
     return len(parts) == 1 and parts[0] in ENUM_STATUS_DAS
 
 
-def da_rank(da, decorated: bool = False) -> tuple:
+def da_rank(da, decorated: bool = False, btype: str | None = None) -> tuple:
     """Sort key for one candidate DA of a bit: boolean status, then a decorated
     enumerated one, then anything else, then a control -- `Oper.*` strictly
     last.
@@ -146,6 +146,21 @@ def da_rank(da, decorated: bool = False) -> tuple:
     also have a plain address. The step is `(0, 1)` rather than a new tier on
     purpose -- renumbering `(1,)` and `(2,)` would disturb everything that
     already compares against them.
+
+    `btype` is the DA's basic type out of the `DataTypeTemplates`, and it
+    decides what the NAME cannot: `stVal` is the DA of a BOOLEAN SPS and of a
+    Dbpos DPC alike. SEL Architect gives a remote bit a plain `db:RB01` on
+    THREE status attributes of a SEL-2440 -- `RBGGIO1.SPCSO01` (BOOLEAN),
+    `PRBGGIO1.SPCSO01` (BOOLEAN) and `DPCGGIO1.DPCSO1` (Dbpos) -- and the
+    Dbpos one comes first in the file. Ranked by name alone the three tied,
+    document order picked the double point, and a viewer that read it as a
+    boolean painted RB01 as 1 for ever (`bool("00")` is True), measured live
+    against a relay whose RB01 was 0. A plain Dbpos keeps a step of its own
+    BELOW the decorated one -- `(0, 2)` -- because it still carries the bit,
+    only with no rule saying how. Any other non-boolean type under a status
+    name (an INS's INT32 `stVal`, an ENS's Enum) is not a bit at all and
+    falls to `(1,)`, beside `actVal`. `None` -- a type that did not resolve,
+    or a caller that has none -- keeps the name-only ranking.
     """
     parts = da_parts(da)
     if fc_is_control_attribute(parts):
@@ -154,7 +169,9 @@ def da_rank(da, decorated: bool = False) -> tuple:
         return (0, 1) if is_enum_status(parts) or is_boolean_status(parts) \
             else (1,)
     if is_boolean_status(parts):
-        return (0,)
+        if btype is None or btype == "BOOLEAN":
+            return (0,)
+        return (0, 2) if btype == "Dbpos" else (1,)
     return (1,)
 
 
