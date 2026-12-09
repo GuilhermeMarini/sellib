@@ -1,7 +1,8 @@
 # SELlib
 
 Read and write the file formats an SEL protective relay project is made of —
-the ones AcSELerator QuickSet produces.
+the ones AcSELerator QuickSet produces, and the settings inside a SEL Grid
+project export.
 
 Nothing here talks to a relay, opens a socket, or knows what a web request is.
 
@@ -28,6 +29,7 @@ for relay in info.relays:
 | module | what it reads |
 |---|---|
 | `sellib.rdb`, `.rdb_cache` | the RDB (an OLE compound database): relays, models, addresses, extracted into a content-addressed cache |
+| `sellib.grx` | a SEL Grid project export (`.grx`), extracted into the RDB's own layout and cache — its inventory carries the devices' passwords in clear text and is never written out |
 | `sellib.settings` | `SET_*.TXT` relay settings |
 | `sellib.dnp_map` | `SET_D<n>.TXT`, the DNP3 point map |
 | `sellib.gle` | QuickSet logic diagrams — parse, and render a page to SVG |
