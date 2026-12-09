@@ -15,6 +15,11 @@ What is inside:
 ``sellib.rdb`` / ``sellib.rdb_cache``
     Extract an RDB (an OLE compound database) into a content-addressed cache,
     and list the relays, models and addresses it holds.
+``sellib.grx``
+    A SEL Grid project export (``.grx``, QuickSet's successor), extracted into
+    the RDB's own layout and cache so everything that reads an RDB's relays
+    reads it unchanged. Its inventory carries the devices' passwords in clear
+    text and is never written to disk.
 ``sellib.settings``
     ``SET_*.TXT`` relay settings, tokenised faithfully.
 ``sellib.dnp_map``
@@ -62,4 +67,4 @@ __all__ = [
     "writable_data_dir",
 ]
 
-__version__ = "3.0.1"
+__version__ = "3.1.0"

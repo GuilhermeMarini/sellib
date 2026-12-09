@@ -5,7 +5,7 @@ extraction, because the upload was keyed by NAME inside each tool's own base
 directory. Since two files with the same sha256 ARE the same file, the
 extraction moved to one directory per content hash:
 
-    <cache>/<sha256>/source.rdb
+    <cache>/<sha256>/source.rdb      (or source.grx, see sellib.grx)
     <cache>/<sha256>/extracted/Relays/...
     <cache>/<sha256>/meta.json
 
@@ -45,14 +45,23 @@ _LOCKS_GUARD = threading.Lock()
 @dataclass(frozen=True)
 class CacheEntry:
     """One extraction in the cache. Every path derives from the hash, never from
-    the file name."""
+    the file name.
+
+    `source_name` is the original file inside the entry: `source.rdb` for a
+    QuickSet RDB, `source.grx` for a SEL Grid export (see `sellib.grx`). The
+    hash is of the CONTENT, so the two kinds never contend for one entry --
+    what guarantees that for a RENAMED file is the format check
+    `rdb.cache_upload_stream` runs before it touches the cache.
+    """
 
     sha256: str
     root: Path
+    source_name: str = "source.rdb"
 
     @property
     def rdb_path(self) -> Path:
-        return self.root / "source.rdb"
+        """The original file. The name is historical: for a GRX it is the .grx."""
+        return self.root / self.source_name
 
     @property
     def extract_dir(self) -> Path:
@@ -68,12 +77,14 @@ class CacheEntry:
         return self.meta_path.is_file() and self.rdb_path.is_file()
 
 
-def entry_for(sha256: str, root: Path | None = None) -> CacheEntry:
+def entry_for(sha256: str, root: Path | None = None,
+              source_name: str = "source.rdb") -> CacheEntry:
     """The cache entry for this content. `root` overrides the cache root."""
     if not _SHA_RE.match(sha256 or ""):
         raise ValueError(f"sha256 invalido: {sha256!r}")
     base = Path(root) if root is not None else _paths.cache_dir()
-    return CacheEntry(sha256=sha256, root=base / sha256)
+    return CacheEntry(sha256=sha256, root=base / sha256,
+                      source_name=source_name)
 
 
 def _forget_lock(sha256: str) -> None:
