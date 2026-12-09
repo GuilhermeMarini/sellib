@@ -28,8 +28,10 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import olefile
 
@@ -64,8 +66,12 @@ _IPADDR_RE = re.compile(
 
 
 def _read_relay_model(relay_dir: Path) -> str | None:
-    cfg = relay_dir / "Misc" / "Cfg.txt"
-    if not cfg.is_file():
+    # Any case: QuickSet writes `Cfg.txt`, SEL Grid writes `CFG.TXT` (see
+    # `sellib.grx`), and on Linux those are two different files. With the exact
+    # name every relay out of a GRX had no model and no family, and a settings
+    # comparator greyed it out as "not a protection relay".
+    cfg = _find_case_insensitive(relay_dir / "Misc", "Cfg.txt")
+    if cfg is None:
         return None
     try:
         text = cfg.read_text(encoding="latin-1", errors="ignore")
@@ -131,6 +137,17 @@ def _relay_meta(extract_dir: Path, relay_name: str) -> tuple[str | None, str | N
     model = _read_relay_model(relay_dir)
     ip = _read_relay_ip(relay_dir, model)
     return model, ip
+
+
+def relay_meta(extract_dir: Path, relay_name: str) -> tuple[str | None, str | None]:
+    """(model, IP) of `Relays/<relay_name>/`, read the way an RDB's are.
+
+    Public because a GRX (`sellib.grx`) extracts into the SAME layout and has
+    to find the model and the address by the SAME rules -- two readings of
+    RELAYTYPE and one relay would land in different families depending on
+    which file it came from.
+    """
+    return _relay_meta(extract_dir, relay_name)
 
 
 #: What a path component may never be. `..` climbs out of the extraction, a
@@ -367,48 +384,97 @@ def _scan_existing(extract_dir: Path) -> list[RelayEntry]:
     return out
 
 
-def _safe_rdb_name(filename: str) -> str:
+def safe_upload_name(filename: str, suffix: str) -> str:
+    """The sanitised upload name, guaranteed to end in `suffix` (".rdb", ".grx")."""
     safe_name = sanitize_name(filename)
-    if not safe_name.lower().endswith(".rdb"):
-        safe_name = safe_name + ".rdb"
+    if not safe_name.lower().endswith(suffix):
+        safe_name = safe_name + suffix
     return safe_name
 
 
-def process_upload_stream(source, length: int, filename: str,
-                          cache_root: Path | None = None,
-                          on_progress=None) -> RdbInfo:
-    """`process_upload`, reading from a stream instead of a `bytes` in memory.
+def _safe_rdb_name(filename: str) -> str:
+    return safe_upload_name(filename, ".rdb")
 
-    Same contract and same content-addressed cache; the difference is that the
-    RDB's 40-140 MB never stay resident. `source` is any object with
-    `.read(n)` -- over HTTP it is the request's `rfile`.
 
-    That changes the order of things: the sha256 only exists AFTER everything
-    has been read, so the file goes first into a temporary beside the cache,
-    and only then do we learn whether that content was already extracted. If
-    it was, the temporary is discarded; if not, it is moved into place with
-    `os.replace` -- same filesystem, so the swap is atomic and a half-written
-    source file never exists for another session to find.
+#: The first 8 bytes of every Compound File (MS-CFB). An RDB that does not
+#: start with them is not an RDB, whatever its extension says.
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _check_is_rdb(path: Path) -> None:
+    """Refuse, BEFORE the cache is touched, what is not a Compound File.
+
+    This used to be left to olefile, which only complains after
+    `_extract_and_collect` has already `rmtree`'d that hash's `extracted/`.
+    With one kind of file there was nothing to lose there. With GRX living in
+    the same cache, a `.grx` renamed `.rdb` landed on the GRX's own entry --
+    same content, same hash -- and wiped it out from under whoever was using
+    it.
+    """
+    with path.open("rb") as fh:
+        head = fh.read(len(_OLE_MAGIC))
+    if head == _OLE_MAGIC:
+        return
+    from olefile.olefile import NotOleFileError
+    if head[:4] == b"PK\x03\x04":
+        raise NotOleFileError(
+            "arquivo ZIP, não um RDB do QuickSet — se veio do SEL Grid, "
+            "envie com a extensão .grx")
+    raise NotOleFileError("não é um RDB do QuickSet (Compound File OLE)")
+
+
+def cache_upload_stream(
+    source,
+    length: int,
+    safe_name: str,
+    *,
+    source_name: str,
+    check: Callable[[Path], None],
+    extract: Callable[[Path, Path, Any], list[RelayEntry]],
+    scan: Callable[[Path], list[RelayEntry]],
+    cache_root: Path | None = None,
+    on_progress=None,
+) -> RdbInfo:
+    """Put a settings container into the content cache and extract it.
+
+    The flow the RDB introduced, with nothing OLE-specific left in it: a SEL
+    Grid GRX (`sellib.grx`) takes the same path, the same cache, the same
+    per-hash lock and the same sweeper. What differs between the two kinds
+    comes in as parameters:
+
+      * `source_name` -- the original's name inside the entry (`source.rdb`);
+      * `check(tmp)` -- refuse what is not that format, BEFORE the cache;
+      * `extract(src, extract_dir, on_progress) -> list[RelayEntry]`;
+      * `scan(extract_dir) -> list[RelayEntry]` -- re-reading an entry that
+        was already complete.
+
+    The sha256 only exists AFTER everything has been read, so the file goes
+    first into a temporary beside the cache, and only then do we learn whether
+    that content was already extracted. If it was, the temporary is
+    discarded; if not, it is moved into place with `os.replace` -- same
+    filesystem, so the swap is atomic and a half-written source file never
+    exists for another session to find.
     """
     def _report(done, total, stage):
         if on_progress is not None:
             on_progress(done, total, stage)
 
     if length <= 0:
-        raise ValueError("arquivo RDB vazio")
+        raise ValueError("arquivo vazio")
 
-    safe_name = _safe_rdb_name(filename)
     base = Path(cache_root) if cache_root is not None else _paths.cache_dir()
-    incoming = base / "_incoming"
+    incoming = base / rdb_cache.INCOMING_DIRNAME
     incoming.mkdir(parents=True, exist_ok=True)
 
-    fd, tmp_name = tempfile.mkstemp(dir=str(incoming), suffix=".rdb-part")
+    fd, tmp_name = tempfile.mkstemp(dir=str(incoming), suffix=".part")
     os.close(fd)
     tmp: Path | None = Path(tmp_name)
     try:
         sha = stream_to_file(source, length, Path(tmp_name),
                              on_progress=on_progress)
-        entry = rdb_cache.entry_for(sha, root=cache_root)
+        check(Path(tmp_name))
+        entry = rdb_cache.entry_for(sha, root=cache_root,
+                                    source_name=source_name)
 
         # The lock is per hash: two callers uploading the same file at the
         # same time used to extract over each other. The second waits and
@@ -418,20 +484,20 @@ def process_upload_stream(source, length: int, filename: str,
             reused = False
             if entry.complete:
                 _report(0, 1, "Reaproveitando extracao existente")
-                relays = _scan_existing(entry.extract_dir)
+                relays = scan(entry.extract_dir)
                 # Edge case: the expected extraction exists but is empty or
                 # incomplete.
                 reused = bool(relays)
             if not reused:
-                _report(0, 1, "Gravando RDB em disco")
+                _report(0, 1, "Gravando arquivo em disco")
                 entry.root.mkdir(parents=True, exist_ok=True)
-                # Sem meta.json ate a extracao terminar: se o processo morrer no
-                # meio, a proxima passada refaz em vez de servir meia extracao.
+                # No meta.json until the extraction finishes: if the process
+                # dies halfway, the next pass redoes it instead of serving
+                # half an extraction.
                 entry.meta_path.unlink(missing_ok=True)
                 os.replace(Path(tmp_name), entry.rdb_path)
-                tmp = None                    # o temporario virou o definitivo
-                relays = _extract_and_collect(entry.rdb_path, entry.extract_dir,
-                                              on_progress)
+                tmp = None                    # the temporary became the original
+                relays = extract(entry.rdb_path, entry.extract_dir, on_progress)
                 rdb_cache.write_meta(entry, safe_name, len(relays))
             else:
                 rdb_cache.touch(entry)
@@ -446,6 +512,26 @@ def process_upload_stream(source, length: int, filename: str,
         reused=reused,
         relays=relays,
         display_name=safe_name,
+    )
+
+
+def process_upload_stream(source, length: int, filename: str,
+                          cache_root: Path | None = None,
+                          on_progress=None) -> RdbInfo:
+    """`process_upload`, reading from a stream instead of a `bytes` in memory.
+
+    Same contract and same content-addressed cache; the difference is that the
+    RDB's 40-140 MB never stay resident. `source` is any object with
+    `.read(n)` -- over HTTP it is the request's `rfile`. The cache flow lives
+    in `cache_upload_stream`, which a GRX uses too.
+    """
+    if length <= 0:
+        raise ValueError("arquivo RDB vazio")
+    return cache_upload_stream(
+        source, length, _safe_rdb_name(filename),
+        source_name="source.rdb", check=_check_is_rdb,
+        extract=_extract_and_collect, scan=_scan_existing,
+        cache_root=cache_root, on_progress=on_progress,
     )
 
 
