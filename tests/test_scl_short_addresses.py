@@ -195,3 +195,102 @@ class TestWhatTheTemplatesDoNotDeclareIsNotInvented:
     def test_an_undeclared_one_addresses_nothing(self, tmp_path):
         scd = self._scd(tmp_path, '<DA name="q" fc="ST" bType="Quality"/>')
         assert sel_short_addresses(scd) == {"REL_C": {}}
+
+
+class TestTheTypeDecidesWhatTheNameCannot:
+    """A SEL-2440's remote bit, as SEL Architect writes it into the SCD: a
+    plain `db:RB01` on THREE status attributes, the double point first in the
+    file. Measured live against QCD1_TFE_UPC1 with RB01 at 0: the two BOOLEANs
+    answered `False`, `DPCGGIO1.DPCSO1.stVal` answered the Dbpos `'00'` -- and
+    a viewer that took the double point and read it as a boolean painted RB01
+    as 1, because `bool("00")` is True. All three are a `stVal`, so ranked by
+    the name alone they tied and document order chose the wrong one.
+    """
+
+    def _scd(self, tmp_path):
+        text = (
+            '<?xml version="1.0"?>'
+            '<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><IED name="DPAC">'
+            '<AccessPoint name="S1"><Server><LDevice inst="CON">'
+            '<LN0 lnType="T_LLN0" lnClass="LLN0" inst=""/>'
+            '<LN lnType="T_DPC" prefix="DPC" lnClass="GGIO" inst="1">'
+            '<DOI name="DPCSO1"><DAI name="stVal" sAddr="db:RB01"/>'
+            '<SDI name="Oper"><DAI name="ctlVal" sAddr="db:RB01:RB02"/></SDI>'
+            '</DOI></LN>'
+            '<LN lnType="T_SPC" prefix="RB" lnClass="GGIO" inst="1">'
+            '<DOI name="SPCSO01">'
+            '<SDI name="Oper"><DAI name="ctlVal" sAddr="db:RB01"/></SDI>'
+            '<DAI name="stVal" sAddr="db:RB01"/></DOI>'
+            '<DOI name="ISCSO1"><DAI name="stVal" sAddr="db:RB05"/></DOI>'
+            '<DOI name="SPCSO05"><DAI name="stVal" sAddr="db:RB05"/></DOI>'
+            '</LN>'
+            '<LN lnType="T_SPC" prefix="PRB" lnClass="GGIO" inst="1">'
+            '<DOI name="SPCSO01"><DAI name="stVal" sAddr="db:RB01"/></DOI>'
+            '</LN></LDevice></Server></AccessPoint></IED>'
+            '<DataTypeTemplates>'
+            '<LNodeType id="T_LLN0" lnClass="LLN0"/>'
+            '<LNodeType id="T_DPC" lnClass="GGIO">'
+            '<DO name="DPCSO1" type="T_DPCDO"/></LNodeType>'
+            '<LNodeType id="T_SPC" lnClass="GGIO">'
+            '<DO name="SPCSO01" type="T_SPCDO"/>'
+            '<DO name="SPCSO05" type="T_SPCDO"/>'
+            '<DO name="ISCSO1" type="T_INSDO"/></LNodeType>'
+            '<DOType id="T_DPCDO" cdc="DPC">'
+            '<DA name="stVal" fc="ST" bType="Dbpos"/>'
+            '<DA name="Oper" fc="CO" bType="Struct" type="T_DPCOper"/>'
+            '</DOType>'
+            '<DOType id="T_SPCDO" cdc="SPC">'
+            '<DA name="stVal" fc="ST" bType="BOOLEAN"/>'
+            '<DA name="Oper" fc="CO" bType="Struct" type="T_SPCOper"/>'
+            '</DOType>'
+            '<DOType id="T_INSDO" cdc="INS">'
+            '<DA name="stVal" fc="ST" bType="INT32"/></DOType>'
+            '<DAType id="T_DPCOper"><BDA name="ctlVal" bType="BOOLEAN"/></DAType>'
+            '<DAType id="T_SPCOper"><BDA name="ctlVal" bType="BOOLEAN"/></DAType>'
+            '</DataTypeTemplates></SCL>')
+        path = tmp_path / "dpac.scd"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_a_boolean_beats_a_double_point_that_comes_first(self, tmp_path):
+        rb01 = sel_short_addresses(self._scd(tmp_path))["DPAC"]["RB01"]
+        assert (rb01.ln, rb01.do, rb01.da) == ("RBGGIO1", "SPCSO01", "stVal")
+        assert rb01.btype == "BOOLEAN"
+
+    def test_an_integer_status_ranks_below_a_boolean_too(self, tmp_path):
+        """An INS's `stVal` is an INT32: not a bit, whatever it is named."""
+        rb05 = sel_short_addresses(self._scd(tmp_path))["DPAC"]["RB05"]
+        assert rb05.do == "SPCSO05"
+
+    def test_every_candidate_is_kept_best_first(self, tmp_path):
+        """Booleans in file order, then the plain Dbpos, then the command."""
+        from sellib.scl.read import sel_address_candidates
+        rb01 = sel_address_candidates(self._scd(tmp_path))["DPAC"]["RB01"]
+        assert [(p.ln, p.da, p.btype) for p in rb01] == [
+            ("RBGGIO1", "stVal", "BOOLEAN"),
+            ("PRBGGIO1", "stVal", "BOOLEAN"),
+            ("DPCGGIO1", "stVal", "Dbpos"),
+            ("RBGGIO1", "Oper.ctlVal", "BOOLEAN"),
+        ]
+
+    def test_the_short_map_is_the_head_of_every_candidate_list(self, tmp_path):
+        from sellib.scl.read import sel_address_candidates
+        scd = self._scd(tmp_path)
+        heads = {ied: {bit: c[0] for bit, c in bits.items()}
+                 for ied, bits in sel_address_candidates(scd).items()}
+        assert heads == sel_short_addresses(scd)
+
+    def test_the_reference_fixture_did_not_change_winner(self):
+        """Every bit of `saddr_min.scd` keeps the candidate it had before the
+        type entered the rank: there, the type and the name already agree."""
+        got = {b: (p.ln, p.do, p.da) for b, p in _bits().items()}
+        assert got == {
+            "LOC": ("LLN0", "Loc", "stVal"),
+            "PLT01": ("PLT1GGIO1", "Ind01", "stVal"),
+            "PLT02": ("PLT1GGIO1", "Ind02", "stVal"),
+            "SV06": ("PLT1GGIO1", "Ind03", "stVal"),
+            "RB01": ("RBGGIO1", "SPCSO01", "Oper.ctlVal"),
+            "LOCSTA": ("LOCKGGIO2", "Ind04", "stVal"),
+            "52A": ("BKR1CSWI1", "Pos", "stVal"),
+            "52B": ("BKR1CSWI1", "Pos", "stVal"),
+        }

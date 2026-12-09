@@ -342,6 +342,19 @@ class TestDecoratedRank:
         assert da_rank("stVal", decorated=True) < da_rank("actVal")
         assert da_rank("stVal", decorated=True) < da_rank("Oper.ctlVal")
 
+    def test_the_type_splits_what_the_name_cannot(self):
+        """`stVal` is the DA of a BOOLEAN SPS and of a Dbpos DPC alike. A
+        plain Dbpos still carries the bit, so it stays a status -- below the
+        decorated one, which says HOW to decode it. An INT32 or Enum is not a
+        bit, and falls beside `actVal`."""
+        from sellib.scl.mms_tables import da_rank
+        assert da_rank("stVal", btype="BOOLEAN") == da_rank("stVal") == (0,)
+        assert da_rank("stVal", decorated=True) < da_rank("stVal", btype="Dbpos")
+        assert da_rank("stVal", btype="Dbpos") < da_rank("actVal")
+        assert da_rank("stVal", btype="INT32") == da_rank("actVal")
+        assert da_rank("stVal", btype="Enum") == da_rank("actVal")
+        assert da_rank("Oper.ctlVal", btype="BOOLEAN") == (2,)
+
     def test_the_existing_tiers_did_not_shift(self):
         """`tests/test_scd_saddr.py` compara `da_rank(...) == (2,)`."""
         from sellib.scl.mms_tables import da_rank

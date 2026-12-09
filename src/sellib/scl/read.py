@@ -95,6 +95,13 @@ class ScdPoint:
     # corpus's 132,250. See `mms_tables.parse_saddr` and
     # `mms_tables.decode_bit`.
     rule: BitRule | None = None
+    # The DA's basic type, out of the same `DataTypeTemplates` the FC comes
+    # from: `BOOLEAN`, `Dbpos`, `INT32`, `Enum`... It is what tells an SPS's
+    # `stVal` from a DPC's, which the DA's name cannot -- and a reader that
+    # treats a Dbpos as a boolean paints the bit 1 for ever, because py61850
+    # hands it back as the string "00" and `bool("00")` is True. `None` when
+    # the type does not resolve, same as `fc`.
+    btype: str | None = None
 
 
 def sel_short_addresses(source) -> dict[str, dict[str, ScdPoint]]:
@@ -107,8 +114,11 @@ def sel_short_addresses(source) -> dict[str, dict[str, ScdPoint]]:
     One name appears several times within an IED: the same bit shows up as
     `stVal` on the ST side and as `Oper.ctlVal` on the CO side, for instance.
     The one that stays is the one with the LOWEST `da_rank` -- boolean status
-    first, DECORATED enumerated status next, a command last -- with the order
-    the model yields breaking a tie.
+    first, DECORATED enumerated status next, a plain Dbpos after it, a
+    command last -- with the order the model yields breaking a tie. "Boolean"
+    is the DA's `bType`, not its name: see `da_rank` for the SEL-2440 remote
+    bit whose double-point address came first in the file and won. Every
+    candidate, in this order, is `sel_address_candidates`.
 
     This cannot be left to an FC comparison further downstream: that one
     chooses between the FCs of ONE DA, and by then the status candidate would
@@ -127,18 +137,40 @@ def sel_short_addresses(source) -> dict[str, dict[str, ScdPoint]]:
     silence: 55 of the 7,524 bits drawn across a substation's 25 relays, every
     one of them a breaker or disconnector position.
     """
+    return {name: {bit: points[0] for bit, points in by_bit.items()}
+            for name, by_bit in sel_address_candidates(source).items()}
+
+
+def sel_address_candidates(source) -> dict[str, dict[str, tuple[ScdPoint, ...]]]:
+    """`{ied_name: {BIT_NAME: (ScdPoint, ...)}}` -- EVERY address of each bit,
+    best first.
+
+    `sel_short_addresses` keeps the head of each tuple, and that is the whole
+    relation between the two: same walk, same rank (`da_rank`, with the DA's
+    `btype`), ties broken by the order the model yields. The rest of the
+    tuple is what a viewer needs when the head is not the address the user
+    wants read -- and it is common rather than rare: measured on a 32-IED
+    substation SCD, 30 to 457 bits per IED carry more than one readable
+    status address, most of them a remote bit on both `RBGGIO` and the pulse
+    `PRBGGIO`. Where they differ in TYPE (a SEL-2440's `DPCGGIO.DPCSO*`
+    Dbpos beside the two BOOLEANs) the choice changes what gets painted.
+
+    Commands and every other candidate stay in the tuple, ranked last: which
+    of them a caller can READ is the caller's decision, not this reader's.
+    """
     doc = _document(source)
     if doc is None:
         return {}
-    out: dict[str, dict[str, ScdPoint]] = {}
+    out: dict[str, dict[str, tuple[ScdPoint, ...]]] = {}
     for name in doc.ied_names:
         ied = doc.ied(name)
-        out[name] = {} if ied is None else _points_of(ied)
+        out[name] = {} if ied is None else _candidates_of(ied)
     return out
 
 
-def _points_of(ied) -> dict[str, ScdPoint]:
-    """The addressed bits of one resolved IED, best candidate per name.
+def _candidates_of(ied) -> dict[str, tuple[ScdPoint, ...]]:
+    """The addressed bits of one resolved IED, every candidate per name,
+    best first.
 
     Walks the TYPE tree with the instance overlaid on it, which is what
     `py61850`'s model gives; the old reader walked the `DOI`/`SDI`/`DAI`
@@ -146,9 +178,11 @@ def _points_of(ied) -> dict[str, ScdPoint]:
     lives on a `DAI` -- and that was checked rather than assumed: 55,653 bits
     across the reference SEL station's 30 IEDs, identical name for name, with
     the same winning candidate for every one of them.
+
+    The sort is stable, so among equal ranks the model's order stands -- which
+    is exactly the old first-wins over `rank >= best`.
     """
-    bits: dict[str, ScdPoint] = {}
-    best: dict[str, tuple] = {}   # BIT -> rank of the candidate currently winning
+    found: dict[str, list[tuple[tuple, ScdPoint]]] = {}
     for ln in ied.logical_nodes():
         ld_inst = "" if ln.ldevice is None else ln.ldevice.inst
         for attr in ln.walk():
@@ -162,15 +196,15 @@ def _points_of(ied) -> dict[str, ScdPoint]:
             # it, spelled with '.' as SCL spells an SDI descent.
             do = attr.path[0]
             da = ".".join(attr.path[1:])
-            rank = da_rank(da, decorated=spec.alternatives is not None)
+            btype = attr.btype
+            rank = da_rank(da, decorated=spec.alternatives is not None,
+                           btype=btype)
             for i, bit in enumerate(spec.names):
-                if bit in best and rank >= best[bit]:
-                    continue
-                best[bit] = rank
-                bits[bit] = ScdPoint(bit=bit, ld_inst=ld_inst, ln=ln.name,
-                                     do=do, da=da, fc=attr.fc,
-                                     rule=spec.rule_for(i))
-    return bits
+                found.setdefault(bit, []).append((rank, ScdPoint(
+                    bit=bit, ld_inst=ld_inst, ln=ln.name, do=do, da=da,
+                    fc=attr.fc, rule=spec.rule_for(i), btype=btype)))
+    return {bit: tuple(p for _, p in sorted(c, key=lambda rp: rp[0]))
+            for bit, c in found.items()}
 
 
 # -- GOOSE health: the bit that says a publisher stopped arriving ----------
