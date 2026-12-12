@@ -26,6 +26,9 @@ instruction manual, table 13.24, and from reading real RDBs):
   -             AMV001.. + ACT01..   -
   -             PCN01..PCN32         SC01..SC64        (counters)
 
+The SEL-2414 and the SEL-2440, two families of their own, spell all of it the
+way the 7xx does, and are read by the 7xx normaliser.
+
 Public API:
 
     normalize_relay(relay_dir, family) -> RelayModel
@@ -644,6 +647,15 @@ def _3xx_normalize_section(
 # ---------------------------------------------------------------------------
 
 _NORMALIZERS = {
+    # The 24xx IS the 7xx layout, measured on all four 24xx relays of two
+    # station RDBs: `set_L.txt` holds SETnn/RSTnn, SVnn/SVnnPU/SVnnDO,
+    # SCnn{CU,CD,LD,PV}, MVnn, OUTnnn and TMBnA/B, and `set_R.txt` holds
+    # SER1..SER4 plus ALIASn -- so the same normaliser reads it, reports
+    # included. What the 7xx regexes do not cover (SCnnR, SCnnNV, MVnnNV, the
+    # 2414's ACVnn*) falls through to a direct key/value row, which is compared
+    # just the same, only not folded into its counter or variable.
+    "2414": _7xx_normalize_section,
+    "2440": _7xx_normalize_section,
     "3xx": _3xx_normalize_section,
     "4xx": _4xx_normalize_section,
     "7xx": _7xx_normalize_section,
