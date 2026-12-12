@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-Family = Literal["3xx", "4xx", "7xx"]
+Family = Literal["2414", "2440", "3xx", "4xx", "7xx"]
 Dialect = Literal["symbolic", "keyword"]
 
 
@@ -144,7 +144,53 @@ _CAT_3XX: tuple[Group, ...] = (
 )
 
 
+# The SEL-2414 and the SEL-2440 -- a transformer monitor and an automation
+# controller, so not protection relays, but they carry settings in the 7xx's
+# own layout (see `selogic.model`). Each is a family of its own: they share
+# that layout and nothing they do, so a 2414 beside a 2440 is not a comparison
+# anyone wants. The keys and labels are the classes each one's `Cfg.txt` lists
+# under `[CLASSES]`, measured on two of each across a design RDB and an
+# as-left one: the 2440 has eleven, the 2414 those plus F, ACV and NP. `HMI` is
+# not in `[CLASSES]`, but the 2414 on R502 firmware writes a `SET_HMI.TXT`
+# beside the others, and a file the catalogue does not list is skipped without
+# a word.
+_CAT_2440: tuple[Group, ...] = (
+    Group("1",   "Dispositivo",              "set_1.txt",   False, 100),
+    Group("L",   "Logica",                   "set_L.txt",   True,  200),
+    Group("G",   "Global",                   "set_G.txt",   False, 400),
+    Group("R",   "Relatorios",               "set_R.txt",   False, 420),
+    Group("P1",  "Porta 1 (Ethernet)",       "set_P1.txt",  False, 500),
+    Group("P2",  "Porta 2",                  "set_P2.txt",  False, 501),
+    Group("P3",  "Porta 3",                  "set_P3.txt",  False, 502),
+    Group("PF",  "Painel Frontal",           "set_PF.txt",  False, 510),
+    Group("D1",  "DNP 1",                    "set_D1.txt",  False, 600),
+    Group("D2",  "DNP 2",                    "set_D2.txt",  False, 601),
+    Group("D3",  "DNP 3",                    "set_D3.txt",  False, 602),
+)
+
+
+_CAT_2414: tuple[Group, ...] = (
+    Group("1",   "Dispositivo",              "set_1.txt",   False, 100),
+    Group("L",   "Logica",                   "set_L.txt",   True,  200),
+    Group("G",   "Global",                   "set_G.txt",   False, 400),
+    Group("R",   "Relatorios",               "set_R.txt",   False, 420),
+    Group("F",   "Front Panel",              "set_F.txt",   False, 430),
+    Group("ACV", "Variaveis Analogicas de Controle", "set_ACV.txt", False, 440),
+    Group("NP",  "Dados de Placa e Teste",   "set_NP.txt",  False, 450),
+    Group("P1",  "Porta 1 (Ethernet)",       "set_P1.txt",  False, 500),
+    Group("P2",  "Porta 2",                  "set_P2.txt",  False, 501),
+    Group("P3",  "Porta 3",                  "set_P3.txt",  False, 502),
+    Group("PF",  "Painel Frontal",           "set_PF.txt",  False, 510),
+    Group("HMI", "HMI",                      "SET_HMI.TXT", False, 520),
+    Group("D1",  "DNP 1",                    "set_D1.txt",  False, 600),
+    Group("D2",  "DNP 2",                    "set_D2.txt",  False, 601),
+    Group("D3",  "DNP 3",                    "set_D3.txt",  False, 602),
+)
+
+
 _CATALOGS: dict[Family, tuple[Group, ...]] = {
+    "2414": _CAT_2414,
+    "2440": _CAT_2440,
     "3xx": _CAT_3XX,
     "4xx": _CAT_4XX,
     "7xx": _CAT_7XX,
@@ -152,6 +198,8 @@ _CATALOGS: dict[Family, tuple[Group, ...]] = {
 
 
 _DIALECTS: dict[Family, Dialect] = {
+    "2414": "keyword",
+    "2440": "keyword",
     "3xx": "symbolic",
     "4xx": "keyword",
     "7xx": "keyword",
@@ -161,17 +209,27 @@ _DIALECTS: dict[Family, Dialect] = {
 # Padrao para descobrir a familia do RELAYTYPE: SEL-487E-3 -> 4xx, 0311L -> 3xx,
 # SEL-751 -> 7xx. Aceita variacoes: "411L", "SEL-411L-A", "0311C-1", "751".
 _FAMILY_RE = re.compile(r"^(?:SEL-?)?0?([3-9])\d{2}", re.IGNORECASE)
+# The 24xx are named, not matched by a digit: of the SEL-2xxx models only these
+# two were read, and each is its own family. A 2032 communications processor, a 2488 clock or a 2730
+# switch has no settings this catalogue describes, and the SEL-2411 -- the
+# nearest sibling -- was never measured. The trailing `(?!\d)` keeps `24140`
+# or a five-digit part number from passing for one.
+_24XX_RE = re.compile(r"^(?:SEL-?)?24(14|40)(?!\d)", re.IGNORECASE)
 
 
 def family_from_relaytype(relaytype: str | None) -> Family | None:
-    """Infer the family (3xx/4xx/7xx) from the RELAYTYPE in [INFO].
+    """Infer the family (2414/2440/3xx/4xx/7xx) from the RELAYTYPE in [INFO].
 
-    Returns None when the RELAYTYPE matches no known pattern -- an SEL-2414,
-    say, which is automation and communications hardware, not a protection
-    relay. Callers use that None to filter.
+    Returns None when the RELAYTYPE matches no known pattern -- an SEL-2032,
+    say, which is communications hardware with no settings catalogue here.
+    Callers use that None to filter. The SEL-2414 and the SEL-2440 are each
+    a family named after the model.
     """
     if not relaytype:
         return None
+    m24 = _24XX_RE.match(relaytype.strip())
+    if m24:
+        return "2414" if m24.group(1) == "14" else "2440"
     m = _FAMILY_RE.match(relaytype.strip())
     if not m:
         return None
@@ -186,7 +244,12 @@ def family_from_relaytype(relaytype: str | None) -> Family | None:
 
 
 def is_relay_device(relaytype: str | None) -> bool:
-    """True when the RELAYTYPE names a protection relay (3xx/4xx/7xx)."""
+    """True when the RELAYTYPE belongs to a family this catalogue describes.
+
+    The name predates the 24xx families: a 2414 or a 2440 is not a protection
+    relay, but it is a device whose settings can be compared, which is what
+    callers ask.
+    """
     return family_from_relaytype(relaytype) is not None
 
 
