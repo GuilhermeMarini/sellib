@@ -79,11 +79,13 @@ class ParsedSettings:
                  None when the file carries only the `[INFO]` block.
         info:    the `[INFO]` pairs (RELAYTYPE, FID, BFID, PARTNO).
         lines:   data lines in read order. Blank lines are dropped.
+        unread:  line numbers, inside a data section, of what is no setting.
     """
     path: Path
     section: str | None
     info: dict[str, str] = field(default_factory=dict)
     lines: list[Line] = field(default_factory=list)
+    unread: list[int] = field(default_factory=list)
 
     @property
     def relaytype(self) -> str | None:
@@ -104,7 +106,8 @@ def parse_settings_file(path: Path) -> ParsedSettings:
 
     Accepts both `KEY,"VALUE"` and `KEY,VALUE` (unquoted), with the key quoted
     or not: QuickSet writes it bare and a SEL-4xx serves it quoted, and the two
-    have to come out as the same setting. A line matching neither pattern is dropped in silence, and that is defensive on purpose:
+    have to come out as the same setting. A line matching neither pattern is
+    dropped and only noted in `unread`, and that is defensive on purpose:
     QuickSet occasionally emits a malformed line or a proprietary comment, and
     a settings reader has no business failing over one.
     """
@@ -166,7 +169,8 @@ def parse_settings_file(path: Path) -> ParsedSettings:
             result.lines.append(Line(key=key, value=value, lineno=lineno))
             continue
 
-        # Matched nothing -- ignore it (defensive).
+        # Matched nothing -- no reason to fail (defensive), but it is said.
+        result.unread.append(lineno)
 
     return result
 

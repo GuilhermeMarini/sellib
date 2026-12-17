@@ -57,6 +57,15 @@ def test_line_numbers_still_point_into_the_relays_own_file(tmp_path):
     assert _parse(tmp_path / "relay", _FROM_RELAY).lines[0].lineno == 8
 
 
+def test_a_line_of_data_that_is_no_setting_is_counted(tmp_path):
+    """It is still dropped -- an RDB has them, text with a line break in it --
+    but whoever compares the file has to know it was not read whole."""
+    parsed = _parse(tmp_path / "relay", _FROM_RELAY + b'EMMSFS = Y\r\n"IN 102","x"\r\n\r\n')
+    assert parsed.unread == [11, 12]
+    assert len(parsed.lines) == 3
+    assert _parse(tmp_path / "whole", _FROM_RELAY).unread == []
+
+
 def test_the_address_of_a_2414_and_a_2440_is_read(tmp_path):
     """Both keep IPADDR in `set_P1.txt` like the 751, and both came out with no
     address at all: their family reads as "2xx", which had no file named."""
