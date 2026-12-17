@@ -32,17 +32,25 @@ from pathlib import Path
 #   KEY,"VALUE"
 #   KEY,VALUE
 #   KEY,
+#   "KEY","VALUE"      -- a SEL-4xx's own file, read off the relay
+#   "KEY",VALUE
 # Captures KEY (G1) and the raw VALUE (G2 or G3). A VALUE may contain quotes,
 # commas and arbitrary SELOGIC punctuation. Blank and comment lines are
 # filtered out before this runs.
-_KV_QUOTED_RE = re.compile(r'^\s*([^,\s]+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*$')
-_KV_BARE_RE = re.compile(r'^\s*([^,\s]+)\s*,\s*(.*?)\s*$')
+_KV_QUOTED_RE = re.compile(r'^\s*"?([^",\s]+)"?\s*,\s*"((?:[^"\\]|\\.)*)"\s*$')
+_KV_BARE_RE = re.compile(r'^\s*"?([^",\s]+)"?\s*,\s*(.*?)\s*$')
 
 # INFO header: KEY=VALUE, unquoted.
 _INFO_RE = re.compile(r'^\s*([^=\s]+)\s*=\s*(.*?)\s*$')
 
 # Section header: [NAME]
 _SECTION_RE = re.compile(r'^\s*\[\s*([^\]\s]+)\s*\]\s*$')
+
+# Sections that describe the relay and hold no setting. A 4xx puts the list of
+# its I/O boards between `[INFO]` and the data of every file it serves; read as
+# data, each board became a setting the RDB does not have (78 of them across a
+# 411L's 39 files) and the file's section came out as "IOBOARDS".
+_NOT_DATA = frozenset({"IOBOARDS"})
 
 
 @dataclass(frozen=True)
@@ -71,11 +79,13 @@ class ParsedSettings:
                  None when the file carries only the `[INFO]` block.
         info:    the `[INFO]` pairs (RELAYTYPE, FID, BFID, PARTNO).
         lines:   data lines in read order. Blank lines are dropped.
+        unread:  line numbers, inside a data section, of what is no setting.
     """
     path: Path
     section: str | None
     info: dict[str, str] = field(default_factory=dict)
     lines: list[Line] = field(default_factory=list)
+    unread: list[int] = field(default_factory=list)
 
     @property
     def relaytype(self) -> str | None:
@@ -94,8 +104,10 @@ def _read_text(path: Path) -> str:
 def parse_settings_file(path: Path) -> ParsedSettings:
     """Tokenise one SET_*.TXT.
 
-    Accepts both `KEY,"VALUE"` and `KEY,VALUE` (unquoted). A line matching
-    neither pattern is dropped in silence, and that is defensive on purpose:
+    Accepts both `KEY,"VALUE"` and `KEY,VALUE` (unquoted), with the key quoted
+    or not: QuickSet writes it bare and a SEL-4xx serves it quoted, and the two
+    have to come out as the same setting. A line matching neither pattern is
+    dropped and only noted in `unread`, and that is defensive on purpose:
     QuickSet occasionally emits a malformed line or a proprietary comment, and
     a settings reader has no business failing over one.
     """
@@ -116,6 +128,9 @@ def parse_settings_file(path: Path) -> ParsedSettings:
                 in_info = True
                 continue
             in_info = False
+            if section_name.upper() in _NOT_DATA:
+                current_section = None
+                continue
             current_section = section_name
             # The first "real" section is the file's canonical one. Some
             # SET_*.TXT carry `[INFO]` and then a single data section; a few
@@ -132,7 +147,7 @@ def parse_settings_file(path: Path) -> ParsedSettings:
 
         # A data line, inside a real section.
         if current_section is None:
-            # A stray line before any section: ignore it.
+            # A stray line before any section, or one that is not data.
             continue
 
         mq = _KV_QUOTED_RE.match(line)
@@ -154,7 +169,8 @@ def parse_settings_file(path: Path) -> ParsedSettings:
             result.lines.append(Line(key=key, value=value, lineno=lineno))
             continue
 
-        # Matched nothing -- ignore it (defensive).
+        # Matched nothing -- no reason to fail (defensive), but it is said.
+        result.unread.append(lineno)
 
     return result
 

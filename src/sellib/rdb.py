@@ -53,14 +53,16 @@ RELAY_FAMILY_IP_FILE: dict[str, str] = {
     "3xx": "set_p5.txt",
     "4xx": "set_p5.txt",   # SEL-411L, SEL-487E, etc.
     "7xx": "set_p1.txt",   # SEL-751, SEL-787, etc.
+    "2xx": "set_p1.txt",   # SEL-2414, SEL-2440: neither has a model entry
 }
 
 _RELAYTYPE_RE = re.compile(r"RELAYTYPE\s*=\s*(.+)", re.IGNORECASE)
 _MODEL_RE = re.compile(r"SEL-?\s*([0-9][0-9A-Za-z\-]*)", re.IGNORECASE)
 # Matches "IPADDR,..." but NOT "IPADDRE,...". Captures the IPv4, without any
-# CIDR suffix.
+# CIDR suffix. The name comes quoted in a file read off a 4xx (see
+# `sellib.settings`).
 _IPADDR_RE = re.compile(
-    r'^\s*IPADDR\s*,\s*"?(\d{1,3}(?:\.\d{1,3}){3})',
+    r'^\s*"?IPADDR"?\s*,\s*"?(\d{1,3}(?:\.\d{1,3}){3})',
     re.IGNORECASE | re.MULTILINE,
 )
 
