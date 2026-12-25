@@ -18,7 +18,11 @@
                                and one entry changes.
        SEL_GOOSETXAddress      GoSB10's APPID 0010 -> 0011.
        SEL_GOOSETXMinTime      identical, so absent from the result.
-       Siemens-IED-Id          not SEL's, so never compared. -->
+       Siemens-IED-Id          not SEL's, so never compared.
+
+     And the short addresses of the two supervision LNs, which are no
+     Private: every one of PUB_1_5LGOS3's moves slot 3 -> 5, as PUB_1's index
+     does, and every one of LSVS1's 1 -> 2, which MU_1's index cannot prove. -->
 <SCL xmlns="http://www.iec.ch/61850/2003/SCL"
      xmlns:esel="http://www.selinc.com/2006/61850"
      version="2007" revision="B" release="4">
@@ -79,6 +83,15 @@
               </Private>
             </GSEControl>
           </LN0>
+          <LN prefix="PUB_1_5" lnClass="LGOS" inst="3" lnType="LGOS">
+            <DOI name="NdsCom"><DAI name="stVal" sAddr="db:GNCM3" /></DOI>
+            <DOI name="BufOvflCnt"><DAI name="stVal" sAddr="db:GBFO3" /></DOI>
+            <DOI name="St"><DAI name="stVal" sAddr="db:GST3" /></DOI>
+          </LN>
+          <LN lnClass="LSVS" inst="1" lnType="LSVS">
+            <DOI name="NdsCom"><DAI name="stVal" sAddr="db:SNCM1" /></DOI>
+            <DOI name="St"><DAI name="stVal" sAddr="db:SST1" /></DOI>
+          </LN>
         </LDevice>
       </Server>
     </AccessPoint>

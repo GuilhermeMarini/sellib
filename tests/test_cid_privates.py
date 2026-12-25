@@ -141,9 +141,10 @@ class TestGooseSubscription:
         assert d.location == ""
         assert d.identity == ("CFG/GoSB01", "PUB_1")
         assert d.fields == (FieldDiff("index", "3", "5"),)
-        assert d.entries == (EntryDiff(
-            2, "{Bool,BVstring13,Utctime}",
-            "{(VB002$r1)Bool,(r1$o0x1807)BVstring13,Utctime}"),)
+        before = "{Bool,BVstring13,Utctime}"
+        after = "{(VB002$r1)Bool,(r1$o0x1807)BVstring13,Utctime}"
+        assert d.entries == (EntryDiff(2, before, after,
+                                       (FieldDiff("tdlString", before, after),)),)
 
     def test_a_one_sided_subscription_carries_every_field_index_first(self):
         """pac-ct shows at most eight fields, so the ones that identify the
@@ -159,8 +160,8 @@ class TestGooseSubscription:
             FieldDiff("goCbRef", None, "PUB_4CFG/LLN0$GO$GoSB04"),
             FieldDiff("confRev", None, "1"),
         )
-        assert d.entries == (EntryDiff(
-            1, None, "{(VB020$r0)Bool,(r0$o0x1807)BVstring13,Utctime}"),)
+        entry = "{(VB020$r0)Bool,(r0$o0x1807)BVstring13,Utctime}"
+        assert d.entries == (EntryDiff(1, None, entry, (FieldDiff("tdlString", None, entry),)),)
 
     def test_a_subscription_only_in_the_scd_has_the_relay_side_none(self):
         d = _by_ref(_pair())["SEL_GooseSubscription · CFG/GoSB03 · PUB_3"]
@@ -195,7 +196,8 @@ class TestSvSubscription:
         d = _by_ref(_pair())["SEL_SVSubscription · MU_1CFG/LLN0$MS$SVPB01"]
         assert d.identity == ("MU_1CFG/LLN0$MS$SVPB01",)
         assert d.fields == (FieldDiff("index", None, "2"),)
-        assert d.entries == (EntryDiff(2, "BVstring13", "(IAQ)BVstring13"),)
+        assert d.entries == (EntryDiff(2, "BVstring13", "(IAQ)BVstring13", (
+            FieldDiff("tdlString", "BVstring13", "(IAQ)BVstring13"),)),)
 
 
 class TestTxAddress:
@@ -607,3 +609,210 @@ class TestRepeatedKeys:
                         '<esel:Extra x="1"/></Private></IED>')
         (d,) = compare_privates(doc("q=1"), doc("q=2"), ied_a="R")
         assert d.fields == (FieldDiff("Extra@x", "q=1", "q=2"),)
+
+
+def _goose_block(*subs: str) -> str:
+    return ('<IED name="R"><Private type="SEL_GooseSubscription">' + "".join(subs)
+            + "</Private></IED>")
+
+
+class TestIdentityIsNotPosition:
+    """A subscription with no key of its own, or a second copy of one, is
+    numbered -- and the number must count only what it could be confused
+    with. Counting every subscription before it made one extra subscription
+    listed ahead renumber every later one, so each paired with the wrong
+    counterpart or none."""
+
+    @pytest.mark.parametrize("kind, keyless, keyed", [
+        ("SEL_GooseSubscription", '<esel:GooseSubscription datSet="{x}"/>',
+         '<esel:GooseSubscription goCbRef="G"/>'),
+        ("SEL_SVSubscription", '<esel:SVSubscription smpRate="{x}"/>',
+         '<esel:SVSubscription svCbRef="M"/>'),
+    ])
+    def test_a_keyless_subscription_is_numbered_among_keyless_ones_only(self, kind, keyless, keyed):
+        def doc(*subs):
+            return _doc(f'<IED name="R"><Private type="{kind}">{"".join(subs)}</Private></IED>')
+        first, second = keyless.format(x="1"), keyless.format(x="2")
+        a = doc(first, second)
+        b = doc(keyed, first, keyed.replace('"/>', '2"/>'), second)
+        diffs = compare_privates(a, b, ied_a="R")
+        assert [d.verdict for d in diffs] == [ONLY_B, ONLY_B], [d.ref for d in diffs]
+        assert compare_privates(doc(first, second), doc(keyed, first, second),
+                                ied_a="R")[0].identity in (("G",), ("M",))
+
+    def test_a_duplicate_is_numbered_among_copies_of_its_own_identity(self):
+        sub = '<esel:GooseSubscription iedName="P" ldInst="CFG" cbName="G" index="{i}"/>'
+        other = '<esel:GooseSubscription iedName="Q" ldInst="CFG" cbName="H"/>'
+        a = _doc(_goose_block(sub.format(i=1), sub.format(i=2)))
+        b = _doc(_goose_block(other, sub.format(i=1), other.replace('"H"', '"K"'),
+                              sub.format(i=2)))
+        assert [d.ref for d in compare_privates(a, b, ied_a="R")] == [
+            "SEL_GooseSubscription · CFG/H · Q",
+            "SEL_GooseSubscription · CFG/K · Q",
+        ]
+
+    def test_a_key_that_spells_a_number_never_takes_another_s(self):
+        """A `goCbRef` of `#1` beside the first keyless subscription: both are
+        still read, and each still pairs with its counterpart."""
+        def doc(index, *ahead):
+            return _doc(_goose_block(*ahead, '<esel:GooseSubscription goCbRef="#1" index="1"/>',
+                                     f'<esel:GooseSubscription index="{index}"/>'))
+        diffs = compare_privates(doc("2"), doc("3", '<esel:GooseSubscription goCbRef="X"/>'),
+                                 ied_a="R")
+        assert [(d.identity, d.verdict, d.fields) for d in diffs] == [
+            (("#2",), DIFFERENT, (FieldDiff("index", "2", "3"),)),
+            (("X",), ONLY_B, ()),
+        ]
+
+
+class TestWholeEntries:
+    """A receive-list entry used to be its `tdlString` and nothing else: an
+    entry that changed anywhere else compared equal."""
+
+    @staticmethod
+    def _doc(entry: str) -> SclDocument:
+        return _doc(_goose_block('<esel:GooseSubscription goCbRef="G">'
+                                 f'{entry}</esel:GooseSubscription>'))
+
+    def test_an_entry_that_differs_outside_its_tdlString_is_a_difference(self):
+        (d,) = compare_privates(self._doc('<esel:GooseRxEntry tdlString="x" q="1"/>'),
+                                self._doc('<esel:GooseRxEntry tdlString="x" q="2"/>'),
+                                ied_a="R")
+        assert d.entries == (EntryDiff(1, "x", "x", (FieldDiff("q", "1", "2"),)),)
+
+    def test_an_element_inside_an_entry_is_compared(self):
+        (d,) = compare_privates(
+            self._doc('<esel:GooseRxEntry tdlString="x"><esel:M v="1"/></esel:GooseRxEntry>'),
+            self._doc('<esel:GooseRxEntry tdlString="x"><esel:M v="2"/></esel:GooseRxEntry>'),
+            ied_a="R")
+        assert d.entries[0].fields == (FieldDiff("M@v", "1", "2"),)
+
+    def test_an_entry_on_one_side_carries_all_of_itself(self):
+        (d,) = compare_privates(self._doc(""),
+                                self._doc('<esel:GooseRxEntry tdlString="x" q="1"/>'),
+                                ied_a="R")
+        assert d.entries == (EntryDiff(1, None, "x", (FieldDiff("tdlString", None, "x"),
+                                                      FieldDiff("q", None, "1"))),)
+
+
+def _commented(xml: str) -> SclDocument:
+    """`_doc`, through a parser that keeps comments, as py61850's own does
+    since it began to."""
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    return SclDocument(ET.fromstring(
+        '<SCL xmlns="http://www.iec.ch/61850/2003/SCL" '
+        'xmlns:esel="http://www.selinc.com/2006/61850">' + xml + "</SCL>", parser))
+
+
+class TestEveryTextIsRead:
+    """A Private's own text was compared only for a type nobody reads by
+    meaning, and the text after an element -- its tail -- never: in both
+    places a change went unseen."""
+
+    @pytest.mark.parametrize("kind, body", [
+        ("SEL_GooseSubscription", '<esel:GooseSubscription goCbRef="G"/>'),
+        ("SEL_SVSubscription", '<esel:SVSubscription svCbRef="M"/>'),
+        ("SEL_GOOSETXAddress", '<esel:Address><esel:P type="APPID">1</esel:P></esel:Address>'),
+        ("SEL_Quality_Processing", '<esel:QualityProcessing address="VB001" value="q"/>'),
+        ("SEL_IedInfo", "<esel:ModelVersionMin>R1</esel:ModelVersionMin>"),
+    ])
+    def test_a_private_s_own_text_is_compared_whatever_its_type(self, kind, body):
+        def doc(text):
+            return _doc(f'<IED name="R"><Private type="{kind}">{text}{body}</Private></IED>')
+        (d,) = compare_privates(doc("one"), doc("two"), ied_a="R")
+        assert (d.ref, d.fields) == (kind, (FieldDiff("#text", "one", "two"),))
+
+    @pytest.mark.parametrize("kind, body, ref, name", [
+        ("SEL_X", "<esel:A/>{t}", "SEL_X", "A#tail"),
+        ("SEL_X", "<esel:MMS><esel:A/>{t}</esel:MMS>", "SEL_X", "MMS/A#tail"),
+        ("SEL_GooseSubscription", '<esel:GooseSubscription goCbRef="G"/>{t}',
+         "SEL_GooseSubscription · G", "#tail"),
+        ("SEL_SVSubscription", '<esel:SVSubscription svCbRef="M"/>{t}',
+         "SEL_SVSubscription · M", "#tail"),
+        ("SEL_Quality_Processing", '<esel:QualityProcessing address="VB001" value="q"/>{t}',
+         "SEL_Quality_Processing", "VB001#tail"),
+        ("SEL_GOOSETXAddress", '<esel:Address><esel:P type="APPID">1</esel:P>{t}</esel:Address>',
+         "SEL_GOOSETXAddress", "APPID#tail"),
+        ("SEL_GOOSETXAddress", '<esel:Address><esel:P type="APPID">1</esel:P></esel:Address>{t}',
+         "SEL_GOOSETXAddress", "Address#tail"),
+        ("SEL_IedInfo", "<esel:CidSentTime>x</esel:CidSentTime>{t}",
+         "SEL_IedInfo", "CidSentTime#tail"),
+    ])
+    def test_the_text_after_an_element_is_compared(self, kind, body, ref, name):
+        def doc(t):
+            return _doc(f'<IED name="R"><Private type="{kind}">{body.format(t=t)}</Private></IED>')
+        (d,) = compare_privates(doc("one"), doc("two"), ied_a="R")
+        assert (d.ref, d.fields) == (ref, (FieldDiff(name, "one", "two"),))
+
+    @pytest.mark.parametrize("body, where", [
+        ('<esel:GooseSubscription goCbRef="G">{t}</esel:GooseSubscription>', "fields"),
+        ('<esel:GooseSubscription goCbRef="G"><esel:GooseRxEntry tdlString="x">{t}'
+         "</esel:GooseRxEntry></esel:GooseSubscription>", "entry"),
+    ])
+    def test_a_subscription_s_and_an_entry_s_own_text_is_compared(self, body, where):
+        def doc(t):
+            return _doc(_goose_block(body.format(t=t)))
+        (d,) = compare_privates(doc("one"), doc("two"), ied_a="R")
+        found = d.fields if where == "fields" else d.entries[0].fields
+        assert found == (FieldDiff("#text", "one", "two"),)
+
+    def test_the_text_after_an_entry_is_the_entry_s(self):
+        def doc(t):
+            return _doc(_goose_block('<esel:GooseSubscription goCbRef="G">'
+                                     f'<esel:GooseRxEntry tdlString="x"/>{t}'
+                                     '</esel:GooseSubscription>'))
+        (d,) = compare_privates(doc("one"), doc("two"), ied_a="R")
+        assert d.entries == (EntryDiff(1, "x", "x", (FieldDiff("#tail", "one", "two"),)),)
+
+    def test_text_where_it_sits_is_compared_and_not_only_its_characters(self):
+        """The same characters before an element and after it are two texts."""
+        def doc(body):
+            return _doc(f'<IED name="R"><Private type="SEL_X"><esel:M>{body}</esel:M>'
+                        f'</Private></IED>')
+        (d,) = compare_privates(doc("x<esel:A/>"), doc("<esel:A/>x"), ied_a="R")
+        assert d.fields == (FieldDiff("M", "x", None), FieldDiff("M/A#tail", None, "x"))
+
+    def test_a_comment_does_not_cut_a_text_short(self):
+        """py61850's parser keeps comments, and text after one is the
+        comment's tail: reading only `text` read `1` out of `1<!-- -->0`."""
+        def doc(value):
+            return _commented(f'<IED name="R"><Private type="SEL_X"><esel:V>{value}</esel:V>'
+                              f'</Private></IED>')
+        (d,) = compare_privates(doc("1<!-- a note -->0"), doc("1"), ied_a="R")
+        assert d.fields == (FieldDiff("V", "10", "1"),)
+        assert compare_privates(doc("1<!-- a note -->0"), doc("10"), ied_a="R") == ()
+
+    @pytest.mark.parametrize("kind, body, name", [
+        ("SEL_Quality_Processing", '<esel:QualityProcessing address="VB001" value="q" note="{x}"/>',
+         "VB001@note"),
+        ("SEL_Quality_Processing", '<esel:QualityProcessing address="VB001" value="q">{x}'
+                                   "</esel:QualityProcessing>", "VB001#text"),
+        ("SEL_Quality_Processing", '<esel:QualityProcessing address="VB001" value="q">'
+                                   '<esel:M v="{x}"/></esel:QualityProcessing>', "VB001/M@v"),
+        ("SEL_GOOSETXAddress", '<esel:Address><esel:P type="APPID" unit="{x}">1</esel:P>'
+                               "</esel:Address>", "APPID@unit"),
+        ("SEL_GOOSETXAddress", '<esel:Address kind="{x}"><esel:P type="APPID">1</esel:P>'
+                               "</esel:Address>", "Address@kind"),
+    ])
+    def test_everything_in_a_keyed_element_is_compared_not_only_its_value(self, kind, body, name):
+        def doc(x):
+            return _doc(f'<IED name="R"><Private type="{kind}">{body.format(x=x)}</Private></IED>')
+        (d,) = compare_privates(doc("1"), doc("2"), ied_a="R")
+        assert d.fields == (FieldDiff(name, "1", "2"),)
+
+
+class TestLocationIsAReference:
+    """A location is where in the IED a block sits, in 61850 reference style.
+    An access point's name and its `Server` are not part of a reference, and
+    carrying them made blocks above any LDevice fail to pair when two files
+    named the access point differently."""
+
+    @pytest.mark.parametrize("where", ["<Server>{}</Server>", "{}"])
+    def test_a_block_above_any_ldevice_pairs_across_access_point_names(self, where):
+        def doc(ap, v):
+            block = f'<Private type="SEL_X"><esel:V>{v}</esel:V></Private>'
+            return _doc(f'<IED name="R"><AccessPoint name="{ap}">{where.format(block)}'
+                        f"</AccessPoint></IED>")
+        (d,) = compare_privates(doc("S1", "1"), doc("P1", "2"), ied_a="R")
+        assert (d.verdict, d.location, d.fields) == (DIFFERENT, "",
+                                                     (FieldDiff("V", "1", "2"),))

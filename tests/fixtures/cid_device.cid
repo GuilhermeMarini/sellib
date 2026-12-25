@@ -58,6 +58,15 @@
               </Private>
             </GSEControl>
           </LN0>
+          <LN prefix="PUB_1_5" lnClass="LGOS" inst="3" lnType="LGOS">
+            <DOI name="NdsCom"><DAI name="stVal" sAddr="db:GNCM5" /></DOI>
+            <DOI name="BufOvflCnt"><DAI name="stVal" sAddr="db:GBFO5" /></DOI>
+            <DOI name="St"><DAI name="stVal" sAddr="db:GST5" /></DOI>
+          </LN>
+          <LN lnClass="LSVS" inst="1" lnType="LSVS">
+            <DOI name="NdsCom"><DAI name="stVal" sAddr="db:SNCM2" /></DOI>
+            <DOI name="St"><DAI name="stVal" sAddr="db:SST2" /></DOI>
+          </LN>
         </LDevice>
       </Server>
     </AccessPoint>
