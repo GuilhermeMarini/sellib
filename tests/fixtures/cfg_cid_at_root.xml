@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Hand-written. The shape a SEL-2414/2440/751/311C serves as /CFG.XML: the
+     CID is declared at the root folder, `classFilePath="\"`. Every value is
+     invented; a real CFG.XML also carries the relay's MAC address and part
+     number, which are deliberately absent here. -->
+<IedDescription>
+   <NamePlate fid="SEL-2414-R500-V0-Z100100-D20250101" config="000000">
+      <FidDetail manufacturer="SEL" modelNumber="SEL-2414" firmwareRevisionType="R"
+                 firmwareRevision="500" firmwareDateCode="20250101"/>
+   </NamePlate>
+   <SettingClasses>
+      <SettingClass classLongName="Logic Settings" classShortName="L"
+                    classShortDesignator="L" classInstance="1"
+                    classFilename="SET_L1.TXT" classFilePath="\SETTINGS\" classFileVersion="001"/>
+      <SettingClass classLongName="IEC 61850 CID" classShortName="S"
+                    classShortDesignator="S" classInstance=""
+                    classFilename="SET_61850.CID" classFilePath="\" classFileVersion="010"/>
+   </SettingClasses>
+</IedDescription>

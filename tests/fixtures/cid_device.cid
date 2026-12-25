@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hand-written, the relay side of a CID comparison: the single-IED SCL a
+     relay's SET_61850.CID inflates to. Its counterpart, and the list of what
+     differs, is cid_reference.scd. Every name and value is invented. -->
+<SCL xmlns:esel="http://www.selinc.com/2006/61850" version="2007" revision="B" release="4" xmlns="http://www.iec.ch/61850/2003/SCL">
+  <Header id="REFERENCE" version="2" revision="1.0" toolID="AcSELerator Architect"/>
+  <IED name="REL_A" type="SEL_487E" manufacturer="SEL" configVersion="487E-3">
+    <Private type="SEL_IedInfo">
+      <esel:ModelNumber>SEL-487E</esel:ModelNumber>
+      <esel:ModelNumber>SEL-487E-3</esel:ModelNumber>
+      <esel:ModelVersionMin>R400</esel:ModelVersionMin>
+      <esel:ClassFileVersion>011</esel:ClassFileVersion>
+      <esel:IcdFilePath>D:\Other\Palette\REL_A.CID</esel:IcdFilePath>
+      <esel:CidSentTime>01/02/2026 10:00:00</esel:CidSentTime>
+    </Private>
+    <Private type="SEL_IedComm">
+      <esel:MMS inactivityTimeout="900" />
+      <esel:FtpUsername>2AC</esel:FtpUsername>
+    </Private>
+    <Private type="SEL_Quality_Processing">
+      <esel:QualityProcessing address="VB001" value="q=0x1807" />
+      <esel:QualityProcessing address="VB002" value="q=0x1800" />
+      <esel:QualityProcessing address="VB003" value="q=0x1807" />
+    </Private>
+    <Private type="SEL_GooseSubscription">
+      <esel:GooseSubscription iedName="PUB_2" ldInst="CFG" cbName="GoSB02" datSet="DS2" appId="PUB_2_GO2" goCbRef="PUB_2CFG/LLN0$GO$GoSB02" confRev="1" mAddr="01-0C-CD-01-00-02" APPID="0002" VLAN-ID="002" VLAN-PRIORITY="4" datSetRef="PUB_2CFG/LLN0$DS2" index="1">
+        <esel:GooseRxEntry tdlString="{(VB010$r0)Bool,(r0$o0x1807)BVstring13,Utctime}" />
+      </esel:GooseSubscription>
+      <esel:GooseSubscription iedName="PUB_1" ldInst="CFG" cbName="GoSB01" datSet="DS1" appId="PUB_1_GO1" goCbRef="PUB_1CFG/LLN0$GO$GoSB01" pubRxStatus="VB050" confRev="1" mAddr="01-0C-CD-01-00-01" APPID="0001" VLAN-ID="001" VLAN-PRIORITY="4" datSetRef="PUB_1CFG/LLN0$DS1" index="5">
+        <esel:GooseRxEntry tdlString="{(VB001$r0)Bool,(r0$o0x1807)BVstring13,Utctime}" />
+        <esel:GooseRxEntry tdlString="{(VB002$r1)Bool,(r1$o0x1807)BVstring13,Utctime}" />
+      </esel:GooseSubscription>
+      <esel:GooseSubscription iedName="PUB_4" ldInst="CFG" cbName="GoSB04" datSet="DS4" goCbRef="PUB_4CFG/LLN0$GO$GoSB04" confRev="1" mAddr="01-0C-CD-01-00-04" APPID="0004" VLAN-ID="004" VLAN-PRIORITY="4" index="3">
+        <esel:GooseRxEntry tdlString="{(VB020$r0)Bool,(r0$o0x1807)BVstring13,Utctime}" />
+      </esel:GooseSubscription>
+    </Private>
+    <Private type="SEL_SVSubscription">
+      <esel:SVSubscription smvID="MU_1_SV1" smpRate="4800" smpMod="SmpPerSec" nofASDU="1" svCbRef="MU_1CFG/LLN0$MS$SVPB01" confRev="1" mAddr="01-0C-CD-04-00-01" APPID="4001" VLAN-ID="401" VLAN-PRIORITY="4" datSetRef="MU_1CFG/LLN0$PhsMeas1" index="2">
+        <esel:SVRxEntry tdlString="(IAS)Long" />
+        <esel:SVRxEntry tdlString="(IAQ)BVstring13" />
+      </esel:SVSubscription>
+    </Private>
+    <AccessPoint name="S1">
+      <Server>
+        <LDevice inst="CFG">
+          <LN0 lnType="LN0" lnClass="LLN0" inst="">
+            <GSEControl name="GoSB10" datSet="DS10" confRev="1" appID="REL_A_GO10">
+              <Private type="SEL_GOOSETXAddress">
+                <esel:Address>
+                  <esel:P type="MAC-Address">01-0C-CD-01-00-10</esel:P>
+                  <esel:P type="APPID">0011</esel:P>
+                  <esel:P type="VLAN-ID">010</esel:P>
+                  <esel:P type="VLAN-PRIORITY">4</esel:P>
+                </esel:Address>
+              </Private>
+              <Private type="SEL_GOOSETXMinTime">
+                <esel:MinTime>4</esel:MinTime>
+              </Private>
+            </GSEControl>
+          </LN0>
+        </LDevice>
+      </Server>
+    </AccessPoint>
+  </IED>
+</SCL>
