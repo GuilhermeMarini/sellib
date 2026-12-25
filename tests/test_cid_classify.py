@@ -22,6 +22,7 @@ Everything else is "other": SEL bookkeeping a person may still want to see.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from py61850.scl import SclDocument
@@ -38,6 +39,15 @@ from sellib.cid import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@dataclass(frozen=True)
+class _Difference:
+    """The shape of `py61850.scl.compare.ShortAddressDifference`, which this
+    library must not import: a frozen record with `ref`, `a` and `b`."""
+    ref: str
+    a: str | None
+    b: str | None
 
 
 def _goose(cb: str, publisher: str, a: str | None, b: str | None,
@@ -201,6 +211,29 @@ class TestRenumbering:
         got = classify_short_addresses(iter(rows), privates)
         assert [g.ln for g in got.renumbered] == ["CFG/LSVS1", "CFG/PUB_1_5LGOS3"]
 
+    def test_one_index_move_cannot_prove_two_lns(self):
+        """Two LNs shifting 3 -> 5 beside one subscription going 3 -> 5: the
+        SCD would have had both on slot 3, and nothing says which of them the
+        subscription supervises. Proving either, by ref order or otherwise,
+        is the unproven case passed off as noise."""
+        second = [(r.replace("PUB_1_5LGOS3", "PUB_7_5LGOS9"), a, b)
+                  for r, a, b in LGOS_3_TO_5]
+        got = classify_short_addresses([*LGOS_3_TO_5, *second],
+                                       [_goose("CFG/GoSB01", "PUB_1", "3", "5")])
+        assert got.renumbered == ()
+        assert len(got.other) == 6
+
+    def test_one_shift_on_an_lgos_and_an_lsvs_is_no_contest(self):
+        """Their evidence is of different types, so each has its own."""
+        lsvs = [(r.replace("LSVS1", "LSVS3"), a.replace("1", "3"), b.replace("2", "5"))
+                for r, a, b in LSVS_1_TO_2]
+        got = classify_short_addresses([*LGOS_3_TO_5, *lsvs], [
+            _goose("CFG/GoSB01", "PUB_1", "3", "5"),
+            _sv("MU_1CFG/LLN0$MS$SVPB01", "3", "5")])
+        assert [(g.ln, g.slot_a, g.slot_b) for g in got.renumbered] == [
+            ("CFG/LSVS3", 3, 5), ("CFG/PUB_1_5LGOS3", 3, 5)]
+        assert got.other == ()
+
     def test_lgos_rows_are_not_proven_by_an_sv_index(self):
         got = classify_short_addresses(LGOS_3_TO_5, [_sv("MU_1CFG/LLN0$MS$SVPB01", "3", "5")])
         assert got.renumbered == ()
@@ -210,6 +243,25 @@ class TestRenumbering:
         rows = [("CFG/GOSGGIO3.Ind1.stVal", "db:GNCM3", "db:GNCM5")]
         got = classify_short_addresses(rows, [_goose("CFG/GoSB01", "PUB_1", "3", "5")])
         assert got.other == tuple(rows)
+
+
+class TestInputShapes:
+    def test_rows_shaped_like_py61850s_records_are_read(self):
+        """What `compare_ied(...).short_addresses` holds: frozen records with
+        `.ref`, `.a` and `.b`, not tuples. Unpacking one raised TypeError."""
+        control = ("CON/RB1GGIO1.SPCSO02.Oper.ctlVal", "db:RB02:RB01", "db:RB01:RB02")
+        unrelated = ("PRO/P1PTOC1.Op.general", "db:51P1T", None)
+        rows = [_Difference(*r) for r in (control, *LGOS_3_TO_5, unrelated)]
+        got = classify_short_addresses(rows, [_goose("CFG/GoSB01", "PUB_1", "3", "5")])
+        assert [c.ref for c in got.control] == [control[0]]
+        assert got.renumbered[0].rows == tuple(sorted(LGOS_3_TO_5))
+        assert got.other == (unrelated,)
+
+    def test_tuples_and_records_may_be_mixed(self):
+        rows = [_Difference("PRO/B.Op.general", "db:X", "db:Y"),
+                ("PRO/A.Op.general", "db:X", "db:Y")]
+        assert classify_short_addresses(rows, []).other == (
+            ("PRO/A.Op.general", "db:X", "db:Y"), ("PRO/B.Op.general", "db:X", "db:Y"))
 
 
 class TestOther:

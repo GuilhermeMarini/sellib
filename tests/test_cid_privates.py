@@ -28,11 +28,15 @@ from py61850.scl import SclDocument
 
 from sellib.cid import (
     DIFFERENT,
+    MAX_BLOCK_FIELDS,
+    MAX_NESTING,
     ONLY_A,
     ONLY_B,
+    CidError,
     EntryDiff,
     FieldDiff,
     PrivateDiff,
+    _field_diffs,  # the one helper whose cost is the test
     compare_privates,
 )
 
@@ -156,6 +160,23 @@ class TestGooseSubscription:
         d = _by_ref(_pair())["SEL_GooseSubscription · CFG/GoSB03 · PUB_3"]
         assert d.fields[0] == FieldDiff("index", "2", None)
         assert all(f.b is None for f in d.fields)
+
+    @pytest.mark.parametrize("kind, sub", [
+        ("SEL_GooseSubscription",
+         '<esel:GooseSubscription iedName="PUB_9" ldInst="CFG" cbName="GoSB09"/>'),
+        ("SEL_GooseSubscription", '<esel:GooseSubscription goCbRef="PUB_9CFG/LLN0$GO$GoSB09"/>'),
+        ("SEL_SVSubscription", '<esel:SVSubscription svCbRef="MU_9CFG/LLN0$MS$SVPB01"/>'),
+    ])
+    def test_a_bare_subscription_on_one_side_is_still_a_row(self, kind, sub):
+        """A subscription that carries nothing but what identifies it has no
+        fields left once those are taken for its identity, and no receive
+        list. It is still a subscription one side has and the other lacks."""
+        a = _doc(f'<IED name="R"><Private type="{kind}">{sub}</Private></IED>')
+        b = _doc('<IED name="R"/>')
+        (only_a,) = compare_privates(a, b, ied_a="R")
+        assert (only_a.verdict, only_a.fields, only_a.entries) == (ONLY_A, (), ())
+        (only_b,) = compare_privates(b, a, ied_a="R")
+        assert only_b.verdict == ONLY_B
 
     def test_a_reordered_list_alone_is_not_a_difference(self):
         """PUB_2 is second in the SCD's list and first in the relay's, with
@@ -288,3 +309,123 @@ class TestNothingInABlockGoesUnread:
         assert [d.fields for d in diffs] == [(FieldDiff("index", "1", "3"),),
                                              (FieldDiff("index", "2", "4"),)]
         assert all(d.identity[:2] == ("CFG/G", "P") for d in diffs)
+
+
+def _nested(depth: int, leaf: str) -> str:
+    """`depth` levels of `esel:L` around `leaf`."""
+    return "<esel:L>" * depth + leaf + "</esel:L>" * depth
+
+
+class TestLimits:
+    """A Private block is whatever the file says it is, and the file came off
+    the network. Measured on the reference SCD and a relay's CID: an IED is 9
+    levels deep, a SEL block 2, and the largest block has 254 fields (a
+    `SEL_Quality_Processing`) and the longest receive list 52 entries. The
+    limits are far above that and far below what Python's stack takes."""
+
+    def test_a_block_nested_beyond_the_limit_is_refused_cleanly(self):
+        """Deep enough and the walk used to die with RecursionError."""
+        for depth in (MAX_NESTING + 1, 5000):
+            block = _nested(depth, '<esel:Y v="1"/>')
+            doc = _doc(f'<IED name="R"><Private type="SEL_X">{block}</Private></IED>')
+            with pytest.raises(CidError):
+                compare_privates(doc, doc, ied_a="R")
+
+    def test_a_block_nested_to_the_limit_is_read(self):
+        def doc(v):
+            block = _nested(MAX_NESTING - 1, '<esel:Y v="' + v + '"/>')
+            return _doc(f'<IED name="R"><Private type="SEL_X">{block}</Private></IED>')
+        (d,) = compare_privates(doc("1"), doc("2"), ied_a="R")
+        assert d.fields[0].name.endswith("/Y@v")
+
+    def test_an_ied_nested_beyond_the_limit_is_refused_cleanly(self):
+        """The walk to the blocks goes through every element of the IED."""
+        sdis = '<SDI name="s">' * 5000 + "</SDI>" * 5000
+        doc = _doc(f'<IED name="R"><AccessPoint name="S1"><Server><LDevice inst="CFG">'
+                   f'<LN0 lnClass="LLN0" inst="" lnType="T"><DOI name="d">{sdis}</DOI>'
+                   f'</LN0></LDevice></Server></AccessPoint></IED>')
+        with pytest.raises(CidError):
+            compare_privates(doc, doc, ied_a="R")
+
+    def test_a_block_with_more_fields_than_the_limit_is_refused(self):
+        def doc(n):
+            rows = "".join(f'<esel:QualityProcessing address="VB{i}" value="q"/>'
+                           for i in range(n))
+            return _doc(f'<IED name="R"><Private type="SEL_Quality_Processing">'
+                        f'{rows}</Private></IED>')
+        assert compare_privates(doc(MAX_BLOCK_FIELDS), doc(MAX_BLOCK_FIELDS), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_BLOCK_FIELDS + 1), doc(1), ied_a="R")
+
+    def test_a_receive_list_longer_than_the_limit_is_refused(self):
+        entries = '<esel:GooseRxEntry tdlString="x"/>' * (MAX_BLOCK_FIELDS + 1)
+        doc = _doc('<IED name="R"><Private type="SEL_GooseSubscription">'
+                   '<esel:GooseSubscription iedName="P" ldInst="CFG" cbName="G">'
+                   f'{entries}</esel:GooseSubscription></Private></IED>')
+        with pytest.raises(CidError):
+            compare_privates(doc, doc, ied_a="R")
+
+    def test_the_union_of_field_names_is_built_without_comparing_every_pair(self):
+        """Two blocks with no field in common: the union of their names used
+        to be deduplicated by list membership, one string comparison per pair
+        -- 2 x 10^8 of them for two blocks at the field limit, which is
+        seconds per block, and a file can hold thousands of blocks. Counted
+        rather than timed, so the test is not at the mercy of a slow runner."""
+        compared = 0
+
+        class Name(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                nonlocal compared
+                compared += 1
+                return str.__eq__(self, other)
+
+        n = 2000
+        a = {Name(f"A{i}"): "q" for i in range(n)}
+        b = {Name(f"B{i}"): "q" for i in range(n)}
+        assert len(_field_diffs(a, b)) == 2 * n
+        assert compared < n     # list membership makes it about 4 x 10^6
+
+
+class TestRepeatedKeys:
+    """Two elements naming the same key are two fields, numbered as repeated
+    siblings already are (`name`, `name[2]`, ...). Keeping only one of them
+    hides whatever the other one changed."""
+
+    def test_two_quality_entries_for_one_address_are_both_compared(self):
+        def doc(second):
+            return _doc('<IED name="R"><Private type="SEL_Quality_Processing">'
+                        '<esel:QualityProcessing address="VB001" value="q=1"/>'
+                        f'<esel:QualityProcessing address="VB001" value="{second}"/>'
+                        '</Private></IED>')
+        (d,) = compare_privates(doc("q=2"), doc("q=3"), ied_a="R")
+        assert d.fields == (FieldDiff("VB001[2]", "q=2", "q=3"),)
+
+    def test_a_first_entry_is_not_overwritten_by_a_second_of_the_same_address(self):
+        def doc(first):
+            return _doc('<IED name="R"><Private type="SEL_Quality_Processing">'
+                        f'<esel:QualityProcessing address="VB001" value="{first}"/>'
+                        '<esel:QualityProcessing address="VB001" value="q=9"/>'
+                        '</Private></IED>')
+        (d,) = compare_privates(doc("q=1"), doc("q=2"), ied_a="R")
+        assert d.fields == (FieldDiff("VB001", "q=1", "q=2"),)
+
+    def test_two_address_elements_of_a_tx_block_are_both_compared(self):
+        def doc(appid):
+            return _doc('<IED name="R"><Private type="SEL_GOOSETXAddress">'
+                        '<esel:Address><esel:P type="APPID">0001</esel:P></esel:Address>'
+                        f'<esel:Address><esel:P type="APPID">{appid}</esel:P></esel:Address>'
+                        '</Private></IED>')
+        (d,) = compare_privates(doc("0002"), doc("0003"), ied_a="R")
+        assert d.fields == (FieldDiff("APPID[2]", "0002", "0003"),)
+
+    def test_a_generic_field_never_overwrites_a_keyed_one(self):
+        """An address that happens to spell what the generic reader names an
+        attribute: the address's own change must still show."""
+        def doc(value):
+            return _doc('<IED name="R"><Private type="SEL_Quality_Processing">'
+                        f'<esel:QualityProcessing address="Extra@x" value="{value}"/>'
+                        '<esel:Extra x="1"/></Private></IED>')
+        (d,) = compare_privates(doc("q=1"), doc("q=2"), ied_a="R")
+        assert d.fields == (FieldDiff("Extra@x", "q=1", "q=2"),)

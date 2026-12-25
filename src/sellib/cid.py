@@ -60,13 +60,26 @@ _DATASRC = f"{{{SEL_NS}}}datasrc"
 #: zlib stream that inflates a thousand-fold, which is what a bomb is.
 MAX_CID_BYTES = 16 * 1024 * 1024
 
+#: How deep the walk to SEL's blocks, and the reading of one, may go. A Private
+#: block comes from a file off the network, and a recursive reader of an
+#: unbounded nesting dies with RecursionError. Measured on the reference SCD
+#: and a relay's CID: an IED is 9 levels deep and a SEL block 2.
+MAX_NESTING = 64
+
+#: Fields, and receive-list entries, one block may hold. The same measurement:
+#: the largest real block has 254 fields (a `SEL_Quality_Processing`), the
+#: longest receive list 52 entries.
+MAX_BLOCK_FIELDS = 10_000
+
 #: What `/CFG.XML` calls the CID's `SettingClass`, verbatim.
 CID_SETTING_CLASS = "IEC 61850 CID"
 
 
 class CidError(ValueError):
     """The bytes are not a CID this module can read: neither a zlib stream nor
-    XML, or a zlib stream that is corrupt or ends early.
+    XML, or a zlib stream that is corrupt or ends early. Also raised by
+    `compare_privates` for a document nested deeper than `MAX_NESTING` or a
+    block larger than `MAX_BLOCK_FIELDS`, on either side.
 
     A `ValueError`, so a caller already catching that for a bad file keeps
     catching this. The message is Portuguese: it is shown to whoever is
@@ -270,17 +283,61 @@ class PrivateDiff:
         return " · ".join(p for p in (self.type, self.location, *self.identity) if p)
 
 
+class _Fields(dict[str, str]):
+    """A block's fields, built so that nothing in the block is lost.
+
+    `put` never overwrites. A name already taken gets the numbering repeated
+    siblings get -- `VB001`, `VB001[2]`, ... -- so two `QualityProcessing`
+    for one address, two `Address` elements, or a generic field that happens
+    to spell a keyed one are all still compared. Keeping one of them hid
+    whatever the other changed.
+
+    It also enforces `MAX_BLOCK_FIELDS`, and is the one place that does.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._next: dict[str, int] = {}
+
+    def put(self, name: str, value: str) -> None:
+        if name in self:
+            k = self._next.get(name, 2)
+            while f"{name}[{k}]" in self:
+                k += 1
+            self._next[name] = k + 1
+            name = f"{name}[{k}]"
+        if len(self) >= MAX_BLOCK_FIELDS:
+            raise _block_too_large()
+        self[name] = value
+
+
+def _block_too_large() -> CidError:
+    return CidError(f"Bloco Private recusado: passa de {MAX_BLOCK_FIELDS} campos "
+                    f"(os reais têm algumas centenas).")
+
+
+def _too_deep() -> CidError:
+    return CidError(f"Arquivo recusado: elementos aninhados além de {MAX_NESTING} "
+                    f"níveis (um IED real tem 9).")
+
+
 class _Block(NamedTuple):
     fields: dict[str, str]
     entries: tuple[str, ...] = ()
 
 
-def _flatten(elements, out: dict[str, str], prefix: str = "") -> dict[str, str]:
+def _flatten(elements, out: _Fields, prefix: str = "", depth: int = 1) -> _Fields:
     """Any block, generically: one field per element text and per attribute,
     named by the path of local names down to it -- `MMS@inactivityTimeout`,
     `FtpUsername`. A repeated sibling is numbered from its second occurrence
     (`Originator`, `Originator[2]`, ...), so a list that grows by one on a
-    side names exactly the element it gained."""
+    side names exactly the element it gained.
+
+    `depth` is the level `elements` sit at below the block; anything below
+    `MAX_NESTING` raises `CidError` rather than recursing until Python's own
+    stack gives out."""
+    if elements and depth > MAX_NESTING:
+        raise _too_deep()
     seen: dict[str, int] = {}
     for el in elements:
         name = _local(el.tag)
@@ -289,10 +346,10 @@ def _flatten(elements, out: dict[str, str], prefix: str = "") -> dict[str, str]:
         path = f"{prefix}/{label}" if prefix else label
         text = (el.text or "").strip()
         if text:
-            out[path] = text
+            out.put(path, text)
         for key, value in el.attrib.items():
-            out[f"{path}@{_local(key)}"] = value
-        _flatten(_elements(el), out, path)
+            out.put(f"{path}@{_local(key)}", value)
+        _flatten(_elements(el), out, path, depth + 1)
     return out
 
 
@@ -314,18 +371,23 @@ def _subscriptions(children, element: str, entry: str, identify):
         identity, consumed = identify(el, len(out) + 1)
         while identity in out:          # a file that lists one stream twice
             identity = (*identity, f"#{len(out) + 1}")
-        fields = {k: v for k, v in el.attrib.items() if k not in consumed}
-        entries = []
+        fields = _Fields()
+        for key, value in el.attrib.items():
+            if key not in consumed:
+                fields.put(_local(key), value)
+        entries: list[str] = []
         others = []
         for child in _elements(el):
             if _local(child.tag) == entry:
+                if len(entries) >= MAX_BLOCK_FIELDS:
+                    raise _block_too_large()
                 entries.append(child.get("tdlString") or "")
             else:
                 others.append(child)
-        _flatten(others, fields)
+        _flatten(others, fields, depth=2)
         out[identity] = _Block(fields, tuple(entries))
     if rest:
-        out[()] = _Block(_flatten(rest, {}))
+        out[()] = _Block(_flatten(rest, _Fields()))
     return out
 
 
@@ -347,28 +409,32 @@ def _sv_identity(el, position):
     return (f"#{position}",), set()
 
 
-def _keyed_children(children, element: str, key: str, value: str | None):
+def _keyed_children(children, element: str, key: str, value: str | None,
+                    fields: _Fields, depth: int = 1) -> _Fields:
     """A block that is a list of `element`s, each naming itself in `key`:
-    one field per element, named by its key. `value` is the attribute that
-    holds the value, or `None` for the element's text. Anything else in the
-    block is flattened generically."""
-    fields: dict[str, str] = {}
+    one field per element, named by its key, put into `fields`. `value` is
+    the attribute that holds the value, or `None` for the element's text.
+    Anything else in the block is flattened generically, after the keyed
+    fields, so it can never take a keyed field's name."""
     rest = []
     for el in children:
         name = el.get(key)
         if _local(el.tag) != element or not name:
             rest.append(el)
             continue
-        fields[name] = (el.get(value) if value else (el.text or "").strip()) or ""
-    return _flatten(rest, fields)
+        fields.put(name, (el.get(value) if value else (el.text or "").strip()) or "")
+    return _flatten(rest, fields, depth=depth)
 
 
 def _tx_address(children):
-    fields: dict[str, str] = {}
+    """One field per `P` type, across every `Address` element in the block:
+    a second `Address` numbers its fields (`APPID[2]`) rather than
+    overwriting the first's."""
+    fields = _Fields()
     rest = []
     for el in children:
         if _local(el.tag) == "Address":
-            fields.update(_keyed_children(_elements(el), "P", "type", None))
+            _keyed_children(_elements(el), "P", "type", None, fields, depth=2)
         else:
             rest.append(el)
     return {(): _Block(_flatten(rest, fields))}
@@ -383,9 +449,9 @@ _READERS = {
         ch, "SVSubscription", "SVRxEntry", _sv_identity),
     "SEL_GOOSETXAddress": _tx_address,
     "SEL_Quality_Processing": lambda ch: {(): _Block(_keyed_children(
-        ch, "QualityProcessing", "address", "value"))},
+        ch, "QualityProcessing", "address", "value", _Fields()))},
     "SEL_IedInfo": lambda ch: {(): _Block(_flatten(
-        [el for el in ch if _local(el.tag) not in IED_INFO_BOOKKEEPING], {}))},
+        [el for el in ch if _local(el.tag) not in IED_INFO_BOOKKEEPING], _Fields()))},
 }
 
 
@@ -395,15 +461,18 @@ def _sel_privates(ied: ET.Element) -> dict[tuple[str, str], list[ET.Element]]:
     Walks the whole IED, because SEL writes blocks below it too (the TX
     address on each `GSEControl`), and never INTO a `Private`: its content
     is its vendor's whatever the tags inside look like. Two blocks of one
-    type at one place are read as one.
+    type at one place are read as one. An element deeper than `MAX_NESTING`
+    below the IED raises `CidError`; a real IED is 9 levels deep.
     """
     found: dict[tuple[str, str], list[ET.Element]] = {}
 
-    def walk(node, ld, path):
+    def walk(node, ld, path, depth):
         for child in node:
             name = _local(child.tag)
             if not name:
                 continue
+            if depth > MAX_NESTING:
+                raise _too_deep()
             if name == "Private":
                 kind = child.get("type") or ""
                 if kind.startswith(SEL_PRIVATE_PREFIX):
@@ -411,17 +480,17 @@ def _sel_privates(ied: ET.Element) -> dict[tuple[str, str], list[ET.Element]]:
                                 else ld + ("/" + ".".join(path) if path else ""))
                     found.setdefault((location, kind), []).append(child)
             elif name == "LDevice":
-                walk(child, child.get("inst") or "", ())
+                walk(child, child.get("inst") or "", (), depth + 1)
             elif name == "LN0":
-                walk(child, ld, (*path, "LLN0"))
+                walk(child, ld, (*path, "LLN0"), depth + 1)
             elif name == "LN":
                 walk(child, ld, (*path, (child.get("prefix") or "")
                                  + (child.get("lnClass") or "")
-                                 + (child.get("inst") or "")))
+                                 + (child.get("inst") or "")), depth + 1)
             else:
-                walk(child, ld, (*path, child.get("name") or name))
+                walk(child, ld, (*path, child.get("name") or name), depth + 1)
 
-    walk(ied, None, ())
+    walk(ied, None, (), 1)
     return found
 
 
@@ -433,10 +502,10 @@ def _blocks(ied: ET.Element) -> dict[tuple[str, str, tuple[str, ...]], _Block]:
         if reader is not None:
             blocks = reader(children)
         else:
-            fields = _flatten(children, {})
+            fields = _flatten(children, _Fields())
             text = " ".join((p.text or "").strip() for p in privates).strip()
             if text:
-                fields["#text"] = text
+                fields.put("#text", text)
             blocks = {(): _Block(fields)}
         for identity, block in blocks.items():
             out[(kind, location, identity)] = block
@@ -451,10 +520,12 @@ def _ied_element(doc: SclDocument, name: str) -> ET.Element:
 
 
 def _field_diffs(a: dict[str, str], b: dict[str, str], first=()):
-    names = [n for n in first if n in a or n in b]
-    for n in (*a, *b):
-        if n not in names:
-            names.append(n)
+    """The fields that differ, `first` ahead of the rest in that order, then
+    `a`'s order, then what only `b` has. Linear: the union is a dict, never a
+    list searched once per name."""
+    names = dict.fromkeys(n for n in first if n in a or n in b)
+    names.update(dict.fromkeys(a))
+    names.update(dict.fromkeys(b))
     return tuple(FieldDiff(n, a.get(n), b.get(n)) for n in names
                  if a.get(n) != b.get(n))
 
@@ -484,6 +555,15 @@ def compare_privates(a: SclDocument, b: SclDocument, *, ied_a: str,
     - `SEL_IedInfo`: generically, without `IED_INFO_BOOKKEEPING`.
     - any other SEL type: generically, one field per element text and
       attribute (see `_flatten`).
+
+    A field name two elements share is numbered, never overwritten (see
+    `_Fields`). A subscription on one side only is a row even when it holds
+    nothing but what identifies it; a block of one thing that holds nothing
+    says no more than its absence, and is not.
+
+    The file is not trusted: an element nested deeper than `MAX_NESTING`, or
+    a block of more than `MAX_BLOCK_FIELDS` fields or entries, raises
+    `CidError`.
     """
     blocks_a = _blocks(_ied_element(a, ied_a))
     blocks_b = _blocks(_ied_element(b, ied_a if ied_b is None else ied_b))
@@ -501,9 +581,11 @@ def compare_privates(a: SclDocument, b: SclDocument, *, ied_a: str,
             EntryDiff(i, x, y)
             for i, (x, y) in enumerate(zip_longest(block_a.entries, block_b.entries), 1)
             if x != y)
-        if not fields and not entries:
-            # Nothing differs -- or a block on one side that holds nothing,
-            # which says no more than its absence on the other.
+        if not fields and not entries and (verdict == DIFFERENT or not identity):
+            # Nothing differs -- or a block of one thing on one side that
+            # holds nothing, which says no more than its absence on the
+            # other. A subscription is never this: its identity is itself
+            # the difference.
             continue
         out.append(PrivateDiff(kind, location, identity, verdict, fields, entries))
     return tuple(out)
@@ -527,6 +609,9 @@ _SUPERVISION_EVIDENCE = {"LGOS": "SEL_GooseSubscription",
 #: An LN's name is prefix + class + instance, so its class is the four
 #: letters before the trailing instance digits.
 _SUPERVISION_LN = re.compile(r".*?(LGOS|LSVS)\d+")
+
+#: One short-address difference: `(ref, a, b)`, `None` where a side has none.
+Row = tuple[str, str | None, str | None]
 
 
 @dataclass(frozen=True)
@@ -559,7 +644,7 @@ class Renumbering:
     ln_class: str
     slot_a: int
     slot_b: int
-    rows: tuple[tuple[str, str, str], ...]
+    rows: tuple[Row, ...]
     evidence: PrivateDiff
 
 
@@ -567,12 +652,12 @@ class Renumbering:
 class ShortAddressClasses:
     """The three groups `classify_short_addresses` returns, each in ref order.
 
-    `control` is findings, `renumbered` is noise, and `other` -- the input
-    rows nobody explained -- is everything left, untouched.
+    `control` is findings, `renumbered` is noise, and `other` is every row
+    nobody explained, as a `(ref, a, b)` tuple whatever shape it came in.
     """
     control: tuple[RemoteBitChange, ...]
     renumbered: tuple[Renumbering, ...]
-    other: tuple[tuple[str, str | None, str | None], ...]
+    other: tuple[Row, ...]
 
 
 def _remote_bits(address: str | None) -> tuple[str, ...] | None:
@@ -638,22 +723,33 @@ def _index_move(diff: PrivateDiff) -> tuple[int, int] | None:
     return None
 
 
-def _row_order(row):
+def _as_row(row) -> Row:
+    """`(ref, a, b)` from a 3-tuple or from a record with `.ref`, `.a` and
+    `.b` -- which is what `py61850.scl.compare_ied(...).short_addresses`
+    holds, and which this library does not import."""
+    if hasattr(row, "ref"):
+        return (row.ref, row.a, row.b)
+    ref, a, b = row
+    return (ref, a, b)
+
+
+def _row_order(row: Row):
     """Ref order, ties broken by value; `None` (absent) sorts first."""
     ref, a, b = row
     return (ref, a is not None, a or "", b is not None, b or "")
 
 
-def classify_short_addresses(
-        rows: Iterable[tuple[str, str | None, str | None]],
-        privates: Iterable[PrivateDiff]) -> ShortAddressClasses:
+def classify_short_addresses(rows: Iterable, privates: Iterable[PrivateDiff]
+                             ) -> ShortAddressClasses:
     """Sort short-address differences into findings, noise and the rest.
 
-    `rows` are `(ref, a, b)` -- the short-address differences py61850's
-    compare returns, `ref` in 61850 style without the IED name
+    `rows` are the short-address differences py61850's compare returns:
+    records with `.ref`, `.a` and `.b`, or plain `(ref, a, b)` tuples, mixed
+    if need be. `ref` is in 61850 style without the IED name or an FC
     (`CFG/LGOS3.BufOvflCnt.stVal`), `a`/`b` the address on each side or
-    `None` where that side has none. `privates` is `compare_privates` for the
-    same IED and the same two documents. Either may be any iterable.
+    `None` where that side's DAI has none. `privates` is `compare_privates`
+    for the same IED and the same two documents. Either may be any iterable,
+    and every row comes back as a `(ref, a, b)` tuple.
 
     **control** -- a row whose two values both name only remote bits, on an
     `Oper.ctlVal` or an `stVal`: it changes what a 61850 operate pulses, or
@@ -667,19 +763,25 @@ def classify_short_addresses(
     both sides present), every row shares one shift `a -> b` with `a != b`,
     and exactly one subscription of the matching type -- `SEL_GooseSubscription`
     for LGOS, `SEL_SVSubscription` for LSVS -- has an `index` going exactly
-    `a -> b`, both sides present. One row off the pattern, an index on one
-    side only, or two subscriptions claiming the same shift, and the whole LN
-    is **other**. The pattern alone is not proof: a relay on the reference
-    station has 142 such rows with no index change behind them.
+    `a -> b`, both sides present. One row off the pattern, or an index on one
+    side only, and the whole LN is **other**. The pattern alone is not
+    proof: a relay on the reference station has 142 such rows with no index
+    change behind them.
 
-    **other** -- every row not explained above, as given.
+    **The evidence is used once.** One index move proves at most one LN. Two
+    LNs of one class with the same shift, or two subscriptions with the same
+    move, prove nothing, and every LN involved is **other**: the SCD would
+    have had two of them on one slot, and nothing here says which one the
+    subscription supervises -- taking the first in ref order would be a guess
+    passed off as noise.
+
+    **other** -- every row not explained above.
     """
-    rows = sorted(rows, key=_row_order)
-    privates = tuple(privates)
+    ordered = sorted((_as_row(r) for r in rows), key=_row_order)
     control = []
-    by_ln: dict[tuple[str, str], list] = {}
-    other = []
-    for row in rows:
+    by_ln: dict[tuple[str, str], list[Row]] = {}
+    other: list[Row] = []
+    for row in ordered:
         change = _remote_bit_change(*row)
         if change is not None:
             control.append(change)
@@ -690,16 +792,31 @@ def classify_short_addresses(
         else:
             other.append(row)
 
-    renumbered = []
-    for (ln, ln_class), ln_rows in sorted(by_ln.items()):
+    # Index moves by (Private type, move), and LNs by (class, shift): one
+    # pass over each, so neither side of the match is searched per LN.
+    evidence: dict[tuple[str, tuple[int, int]], list[PrivateDiff]] = {}
+    for diff in privates:
+        move = _index_move(diff)
+        if move is not None:
+            evidence.setdefault((diff.type, move), []).append(diff)
+    contenders: dict[tuple[str, tuple[int, int]], list[tuple[str, str]]] = {}
+    for key, ln_rows in by_ln.items():
         shift = _shift(ln_rows)
-        candidates = [] if shift is None else [
-            d for d in privates
-            if d.type == _SUPERVISION_EVIDENCE[ln_class] and _index_move(d) == shift]
-        if shift is not None and len(candidates) == 1:
-            renumbered.append(Renumbering(ln, ln_class, shift[0], shift[1],
-                                          tuple(ln_rows), candidates[0]))
-        else:
+        if shift is None:
             other.extend(ln_rows)
-    return ShortAddressClasses(tuple(control), tuple(renumbered),
+        else:
+            contenders.setdefault((key[1], shift), []).append(key)
+
+    renumbered = []
+    for (ln_class, shift), lns in contenders.items():
+        found = evidence.get((_SUPERVISION_EVIDENCE[ln_class], shift), [])
+        if len(found) == 1 and len(lns) == 1:
+            ((ln, _),) = lns
+            renumbered.append(Renumbering(ln, ln_class, shift[0], shift[1],
+                                          tuple(by_ln[lns[0]]), found[0]))
+        else:
+            for key in lns:
+                other.extend(by_ln[key])
+    return ShortAddressClasses(tuple(control),
+                               tuple(sorted(renumbered, key=lambda r: r.ln)),
                                tuple(sorted(other, key=_row_order)))
