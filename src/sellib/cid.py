@@ -66,10 +66,28 @@ MAX_CID_BYTES = 16 * 1024 * 1024
 #: and a relay's CID: an IED is 9 levels deep and a SEL block 2.
 MAX_NESTING = 64
 
-#: Fields, and receive-list entries, one block may hold. The same measurement:
-#: the largest real block has 254 fields (a `SEL_Quality_Processing`), the
-#: longest receive list 52 entries.
+#: Fields one block, or one subscription in it, may hold. The same
+#: measurement: the largest real block has 254 (a `SEL_Quality_Processing`).
 MAX_BLOCK_FIELDS = 10_000
+
+#: The limits above count things, and a field's name carries the whole path
+#: down to it, so they alone let a 16 MiB CID ask for tens of GB: 64 nested
+#: tag names of 128 KB each, with 10,000 leaves under them. These count bytes
+#: and visits. The same measurement, on the reference SCD and a relay's CID:
+#:
+#: - a field name, a key or a location: at most 69 characters (the walk's
+#:   longest path anywhere in an IED is 52). Refused past `MAX_PATH` before a
+#:   longer one is ever built.
+#: - a block, as the sum of its field names, values, receive-list entries and
+#:   identity: at most 11,006 bytes; all of one IED's blocks: 16,350.
+#: - a block: at most 262 elements, every visited one counted, not only those
+#:   that make a field (the longest receive list is 52 of them).
+#: - an IED: at most 17 SEL blocks.
+MAX_PATH = 1024
+MAX_BLOCK_BYTES = 1024 * 1024
+MAX_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_BLOCK_ELEMENTS = 10_000
+MAX_IED_BLOCKS = 1000
 
 #: What `/CFG.XML` calls the CID's `SettingClass`, verbatim.
 CID_SETTING_CLASS = "IEC 61850 CID"
@@ -78,8 +96,10 @@ CID_SETTING_CLASS = "IEC 61850 CID"
 class CidError(ValueError):
     """The bytes are not a CID this module can read: neither a zlib stream nor
     XML, or a zlib stream that is corrupt or ends early. Also raised by
-    `compare_privates` for a document nested deeper than `MAX_NESTING` or a
-    block larger than `MAX_BLOCK_FIELDS`, on either side.
+    `compare_privates`, on either side, for a document past any of the
+    limits above: `MAX_NESTING`, `MAX_PATH`, `MAX_BLOCK_FIELDS`,
+    `MAX_BLOCK_BYTES`, `MAX_TOTAL_BYTES`, `MAX_BLOCK_ELEMENTS` or
+    `MAX_IED_BLOCKS`.
 
     A `ValueError`, so a caller already catching that for a bad file keeps
     catching this. The message is Portuguese: it is shown to whoever is
@@ -283,6 +303,41 @@ class PrivateDiff:
         return " · ".join(p for p in (self.type, self.location, *self.identity) if p)
 
 
+class _Budget:
+    """What reading the SEL blocks of one IED, in one document, may cost.
+
+    One per side of a comparison. `start_block` opens a block -- the children
+    of the `Private`s at one place and of one type -- counting every element
+    in it before any is read; `spend` charges the bytes a field, an entry or
+    an identity holds against the block and against the whole IED.
+    """
+
+    __slots__ = ("block", "total")
+
+    def __init__(self) -> None:
+        self.block = 0
+        self.total = 0
+
+    def start_block(self, privates: list[ET.Element]) -> None:
+        self.block = 0
+        visited = 0
+        for private in privates:
+            for _ in private.iter():
+                visited += 1
+                if visited - len(privates) > MAX_BLOCK_ELEMENTS:
+                    raise _refused(f"Bloco Private recusado: passa de "
+                                   f"{MAX_BLOCK_ELEMENTS} elementos")
+
+    def spend(self, size: int) -> None:
+        self.block += size
+        self.total += size
+        if self.block > MAX_BLOCK_BYTES:
+            raise _refused(f"Bloco Private recusado: passa de {MAX_BLOCK_BYTES} bytes")
+        if self.total > MAX_TOTAL_BYTES:
+            raise _refused(f"IED recusado: seus blocos Private passam de "
+                           f"{MAX_TOTAL_BYTES} bytes")
+
+
 class _Fields(dict[str, str]):
     """A block's fields, built so that nothing in the block is lost.
 
@@ -292,14 +347,18 @@ class _Fields(dict[str, str]):
     to spell a keyed one are all still compared. Keeping one of them hid
     whatever the other changed.
 
-    It also enforces `MAX_BLOCK_FIELDS`, and is the one place that does.
+    It is also where a field's cost is charged: a name past `MAX_PATH`, more
+    than `MAX_BLOCK_FIELDS` fields, or bytes past the budget are refused.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, budget: _Budget) -> None:
         super().__init__()
         self._next: dict[str, int] = {}
+        self._budget = budget
 
     def put(self, name: str, value: str) -> None:
+        if len(name) > MAX_PATH:
+            raise _too_long()
         if name in self:
             k = self._next.get(name, 2)
             while f"{name}[{k}]" in self:
@@ -307,13 +366,17 @@ class _Fields(dict[str, str]):
             self._next[name] = k + 1
             name = f"{name}[{k}]"
         if len(self) >= MAX_BLOCK_FIELDS:
-            raise _block_too_large()
+            raise _refused(f"Bloco Private recusado: passa de {MAX_BLOCK_FIELDS} campos")
+        self._budget.spend(len(name) + len(value))
         self[name] = value
 
 
-def _block_too_large() -> CidError:
-    return CidError(f"Bloco Private recusado: passa de {MAX_BLOCK_FIELDS} campos "
-                    f"(os reais têm algumas centenas).")
+def _refused(message: str) -> CidError:
+    return CidError(message + " (os limites ficam muito acima dos arquivos reais).")
+
+
+def _too_long() -> CidError:
+    return _refused(f"Arquivo recusado: um nome ou caminho passa de {MAX_PATH} caracteres")
 
 
 def _too_deep() -> CidError:
@@ -342,18 +405,25 @@ def _flatten(elements, out: _Fields, prefix: str = "", depth: int = 1) -> _Field
     for el in elements:
         name = _local(el.tag)
         seen[name] = seen.get(name, 0) + 1
-        label = name if seen[name] == 1 else f"{name}[{seen[name]}]"
-        path = f"{prefix}/{label}" if prefix else label
+        suffix = "" if seen[name] == 1 else f"[{seen[name]}]"
+        # Measured before the name is built, never after: building it is the
+        # cost the limit is there to refuse.
+        if (len(prefix) + 1 if prefix else 0) + len(name) + len(suffix) > MAX_PATH:
+            raise _too_long()
+        path = f"{prefix}/{name}{suffix}" if prefix else name + suffix
         text = (el.text or "").strip()
         if text:
             out.put(path, text)
         for key, value in el.attrib.items():
-            out.put(f"{path}@{_local(key)}", value)
+            attribute = _local(key)
+            if len(path) + 1 + len(attribute) > MAX_PATH:
+                raise _too_long()
+            out.put(f"{path}@{attribute}", value)
         _flatten(_elements(el), out, path, depth + 1)
     return out
 
 
-def _subscriptions(children, element: str, entry: str, identify):
+def _subscriptions(children, budget: _Budget, element: str, entry: str, identify):
     """`{identity: _Block}` for the subscriptions in a subscription block.
 
     Each subscription is keyed by what `identify` reads off it -- never by
@@ -369,9 +439,12 @@ def _subscriptions(children, element: str, entry: str, identify):
             rest.append(el)
             continue
         identity, consumed = identify(el, len(out) + 1)
+        if any(len(part) > MAX_PATH for part in identity):
+            raise _too_long()
+        budget.spend(sum(map(len, identity)))
         while identity in out:          # a file that lists one stream twice
             identity = (*identity, f"#{len(out) + 1}")
-        fields = _Fields()
+        fields = _Fields(budget)
         for key, value in el.attrib.items():
             if key not in consumed:
                 fields.put(_local(key), value)
@@ -379,15 +452,16 @@ def _subscriptions(children, element: str, entry: str, identify):
         others = []
         for child in _elements(el):
             if _local(child.tag) == entry:
-                if len(entries) >= MAX_BLOCK_FIELDS:
-                    raise _block_too_large()
-                entries.append(child.get("tdlString") or "")
+                # Their number is bounded by MAX_BLOCK_ELEMENTS: each is one.
+                tdl = child.get("tdlString") or ""
+                budget.spend(len(tdl))
+                entries.append(tdl)
             else:
                 others.append(child)
         _flatten(others, fields, depth=2)
         out[identity] = _Block(fields, tuple(entries))
     if rest:
-        out[()] = _Block(_flatten(rest, _Fields()))
+        out[()] = _Block(_flatten(rest, _Fields(budget)))
     return out
 
 
@@ -426,11 +500,11 @@ def _keyed_children(children, element: str, key: str, value: str | None,
     return _flatten(rest, fields, depth=depth)
 
 
-def _tx_address(children):
+def _tx_address(children, budget: _Budget):
     """One field per `P` type, across every `Address` element in the block:
     a second `Address` numbers its fields (`APPID[2]`) rather than
     overwriting the first's."""
-    fields = _Fields()
+    fields = _Fields(budget)
     rest = []
     for el in children:
         if _local(el.tag) == "Address":
@@ -443,15 +517,16 @@ def _tx_address(children):
 #: How each type SEL writes is read. Any SEL type not listed is flattened
 #: generically by `_flatten`.
 _READERS = {
-    "SEL_GooseSubscription": lambda ch: _subscriptions(
-        ch, "GooseSubscription", "GooseRxEntry", _goose_identity),
-    "SEL_SVSubscription": lambda ch: _subscriptions(
-        ch, "SVSubscription", "SVRxEntry", _sv_identity),
+    "SEL_GooseSubscription": lambda ch, budget: _subscriptions(
+        ch, budget, "GooseSubscription", "GooseRxEntry", _goose_identity),
+    "SEL_SVSubscription": lambda ch, budget: _subscriptions(
+        ch, budget, "SVSubscription", "SVRxEntry", _sv_identity),
     "SEL_GOOSETXAddress": _tx_address,
-    "SEL_Quality_Processing": lambda ch: {(): _Block(_keyed_children(
-        ch, "QualityProcessing", "address", "value", _Fields()))},
-    "SEL_IedInfo": lambda ch: {(): _Block(_flatten(
-        [el for el in ch if _local(el.tag) not in IED_INFO_BOOKKEEPING], _Fields()))},
+    "SEL_Quality_Processing": lambda ch, budget: {(): _Block(_keyed_children(
+        ch, "QualityProcessing", "address", "value", _Fields(budget)))},
+    "SEL_IedInfo": lambda ch, budget: {(): _Block(_flatten(
+        [el for el in ch if _local(el.tag) not in IED_INFO_BOOKKEEPING],
+        _Fields(budget)))},
 }
 
 
@@ -461,12 +536,21 @@ def _sel_privates(ied: ET.Element) -> dict[tuple[str, str], list[ET.Element]]:
     Walks the whole IED, because SEL writes blocks below it too (the TX
     address on each `GSEControl`), and never INTO a `Private`: its content
     is its vendor's whatever the tags inside look like. Two blocks of one
-    type at one place are read as one. An element deeper than `MAX_NESTING`
-    below the IED raises `CidError`; a real IED is 9 levels deep.
+    type at one place are read as one.
+
+    The IED comes from a file off the network too: an element deeper than
+    `MAX_NESTING` (a real IED is 9 levels deep), a location longer than
+    `MAX_PATH` -- measured before it is built, at every element the walk
+    passes, not only where a block sits -- or more than `MAX_IED_BLOCKS` SEL
+    blocks raise `CidError`.
     """
     found: dict[tuple[str, str], list[ET.Element]] = {}
+    count = 0
 
-    def walk(node, ld, path, depth):
+    def walk(node, ld, path, size, depth):
+        # `size` is the length the location `ld` + `path` would have; it is
+        # kept alongside so a child's is known before its path is built.
+        nonlocal count
         for child in node:
             name = _local(child.tag)
             if not name:
@@ -476,33 +560,47 @@ def _sel_privates(ied: ET.Element) -> dict[tuple[str, str], list[ET.Element]]:
             if name == "Private":
                 kind = child.get("type") or ""
                 if kind.startswith(SEL_PRIVATE_PREFIX):
+                    count += 1
+                    if count > MAX_IED_BLOCKS:
+                        raise _refused(f"IED recusado: passa de {MAX_IED_BLOCKS} "
+                                       f"blocos Private da SEL")
                     location = (".".join(path) if ld is None
                                 else ld + ("/" + ".".join(path) if path else ""))
                     found.setdefault((location, kind), []).append(child)
-            elif name == "LDevice":
-                walk(child, child.get("inst") or "", (), depth + 1)
-            elif name == "LN0":
-                walk(child, ld, (*path, "LLN0"), depth + 1)
+                continue
+            if name == "LDevice":
+                inst = child.get("inst") or ""
+                if len(inst) > MAX_PATH:
+                    raise _too_long()
+                walk(child, inst, (), len(inst), depth + 1)
+                continue
+            if name == "LN0":
+                pieces: tuple[str, ...] = ("LLN0",)
             elif name == "LN":
-                walk(child, ld, (*path, (child.get("prefix") or "")
-                                 + (child.get("lnClass") or "")
-                                 + (child.get("inst") or "")), depth + 1)
+                pieces = (child.get("prefix") or "", child.get("lnClass") or "",
+                          child.get("inst") or "")
             else:
-                walk(child, ld, (*path, child.get("name") or name), depth + 1)
+                pieces = (child.get("name") or name,)
+            grown = size + (1 if path or ld is not None else 0) + sum(map(len, pieces))
+            if grown > MAX_PATH:
+                raise _too_long()
+            walk(child, ld, (*path, "".join(pieces)), grown, depth + 1)
 
-    walk(ied, None, (), 1)
+    walk(ied, None, (), 0, 1)
     return found
 
 
 def _blocks(ied: ET.Element) -> dict[tuple[str, str, tuple[str, ...]], _Block]:
     out = {}
+    budget = _Budget()
     for (location, kind), privates in _sel_privates(ied).items():
+        budget.start_block(privates)
         children = [c for p in privates for c in _elements(p)]
         reader = _READERS.get(kind)
         if reader is not None:
-            blocks = reader(children)
+            blocks = reader(children, budget)
         else:
-            fields = _flatten(children, _Fields())
+            fields = _flatten(children, _Fields(budget))
             text = " ".join((p.text or "").strip() for p in privates).strip()
             if text:
                 fields.put("#text", text)

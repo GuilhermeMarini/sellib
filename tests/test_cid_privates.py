@@ -26,10 +26,16 @@ from xml.etree import ElementTree as ET
 import pytest
 from py61850.scl import SclDocument
 
+import sellib.cid
 from sellib.cid import (
     DIFFERENT,
+    MAX_BLOCK_BYTES,
+    MAX_BLOCK_ELEMENTS,
     MAX_BLOCK_FIELDS,
+    MAX_IED_BLOCKS,
     MAX_NESTING,
+    MAX_PATH,
+    MAX_TOTAL_BYTES,
     ONLY_A,
     ONLY_B,
     CidError,
@@ -348,17 +354,19 @@ class TestLimits:
             compare_privates(doc, doc, ied_a="R")
 
     def test_a_block_with_more_fields_than_the_limit_is_refused(self):
+        """One element with many attributes: the field limit, apart from the
+        element limit."""
         def doc(n):
-            rows = "".join(f'<esel:QualityProcessing address="VB{i}" value="q"/>'
-                           for i in range(n))
-            return _doc(f'<IED name="R"><Private type="SEL_Quality_Processing">'
-                        f'{rows}</Private></IED>')
+            attrs = " ".join(f'a{i}="q"' for i in range(n))
+            return _doc(f'<IED name="R"><Private type="SEL_X"><esel:E {attrs}/>'
+                        f'</Private></IED>')
         assert compare_privates(doc(MAX_BLOCK_FIELDS), doc(MAX_BLOCK_FIELDS), ied_a="R") == ()
         with pytest.raises(CidError):
             compare_privates(doc(MAX_BLOCK_FIELDS + 1), doc(1), ied_a="R")
 
     def test_a_receive_list_longer_than_the_limit_is_refused(self):
-        entries = '<esel:GooseRxEntry tdlString="x"/>' * (MAX_BLOCK_FIELDS + 1)
+        """Every entry is an element, so the element limit bounds the list."""
+        entries = '<esel:GooseRxEntry tdlString="x"/>' * (MAX_BLOCK_ELEMENTS + 1)
         doc = _doc('<IED name="R"><Private type="SEL_GooseSubscription">'
                    '<esel:GooseSubscription iedName="P" ldInst="CFG" cbName="G">'
                    f'{entries}</esel:GooseSubscription></Private></IED>')
@@ -386,6 +394,176 @@ class TestLimits:
         b = {Name(f"B{i}"): "q" for i in range(n)}
         assert len(_field_diffs(a, b)) == 2 * n
         assert compared < n     # list membership makes it about 4 x 10^6
+
+
+class TestByteLimits:
+    """The field and element limits count things, not bytes, and every field
+    name carries the whole path down to it. A 16 MiB CID could hold a chain
+    of 64 tag names of 128 KB each with 10,000 leaves under it: tens of GB of
+    names. So names and paths are refused past `MAX_PATH` BEFORE a longer one
+    is built, every block has a byte budget, and so does the whole IED.
+
+    Measured on the reference SCD and a relay's CID: the longest field name
+    is 69 characters and the longest path the walk builds 52; a block holds
+    at most 11,006 bytes, an IED's blocks 16,350, a block 262 elements, and
+    an IED 17 SEL blocks."""
+
+    @staticmethod
+    def _text(kind: str, text: str, tag: str = "V") -> str:
+        return f'<Private type="{kind}"><esel:{tag}>{text}</esel:{tag}></Private>'
+
+    def test_a_field_name_at_the_path_limit_is_read_and_one_past_it_is_refused(self):
+        def doc(n, v):
+            return _doc('<IED name="R">' + self._text("SEL_X", v, "a" * n) + "</IED>")
+        (d,) = compare_privates(doc(MAX_PATH, "1"), doc(MAX_PATH, "2"), ied_a="R")
+        assert len(d.fields[0].name) == MAX_PATH
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_PATH + 1, "1"), doc(MAX_PATH + 1, "1"), ied_a="R")
+
+    def test_an_attribute_s_field_name_is_held_to_the_same_limit(self):
+        def doc(attr):
+            tag = "a" * (MAX_PATH - 2)
+            return _doc(f'<IED name="R"><Private type="SEL_X"><esel:{tag} {attr}="1"/>'
+                        f'</Private></IED>')
+        assert compare_privates(doc("b"), doc("b"), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc("bb"), doc("bb"), ied_a="R")
+
+    def test_a_long_attribute_name_is_refused_before_its_field_name_is_built(self, monkeypatch):
+        """The attribute's name alone is past the limit: no field name built
+        from it may ever reach `put`, where it would already have cost what
+        the limit refuses."""
+        longest = 0
+        put = sellib.cid._Fields.put
+
+        def spy(self, name, value):
+            nonlocal longest
+            longest = max(longest, len(name))
+            return put(self, name, value)
+
+        monkeypatch.setattr(sellib.cid._Fields, "put", spy)
+        doc = _doc(f'<IED name="R"><Private type="SEL_X"><esel:E {"b" * (4 * MAX_PATH)}="1"/>'
+                   f'</Private></IED>')
+        with pytest.raises(CidError):
+            compare_privates(doc, doc, ied_a="R")
+        assert longest <= MAX_PATH
+
+    def test_a_subscription_s_identity_is_held_to_the_path_limit(self):
+        def doc(n):
+            return _doc('<IED name="R"><Private type="SEL_GooseSubscription">'
+                        f'<esel:GooseSubscription goCbRef="{"r" * n}"/></Private></IED>')
+        assert compare_privates(doc(MAX_PATH), doc(MAX_PATH), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_PATH + 1), doc(MAX_PATH + 1), ied_a="R")
+
+    def test_identities_are_charged_to_the_block_s_budget(self):
+        """Subscriptions that are nothing but a long `goCbRef`: no field, no
+        entry, and still bytes held. 1 MiB of them is the budget exactly."""
+        def doc(count):
+            subs = "".join(f'<esel:GooseSubscription goCbRef="{i:04d}{"r" * (MAX_PATH - 4)}"/>'
+                           for i in range(count))
+            return _doc(f'<IED name="R"><Private type="SEL_GooseSubscription">{subs}'
+                        f'</Private></IED>')
+        count = MAX_BLOCK_BYTES // MAX_PATH
+        assert count * MAX_PATH == MAX_BLOCK_BYTES     # the sizes below land on it
+        assert compare_privates(doc(count), doc(count), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(count + 1), doc(count), ied_a="R")
+
+    def test_a_keyed_name_is_held_to_the_same_limit(self):
+        def doc(n):
+            return _doc('<IED name="R"><Private type="SEL_Quality_Processing">'
+                        f'<esel:QualityProcessing address="{"V" * n}" value="q"/>'
+                        '</Private></IED>')
+        assert compare_privates(doc(MAX_PATH), doc(MAX_PATH), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_PATH + 1), doc(MAX_PATH + 1), ied_a="R")
+
+    def test_a_location_at_the_path_limit_is_read_and_one_past_it_is_refused(self):
+        """`CFG/LLN0.` is 9 characters; the DOI's name makes up the rest."""
+        def doc(n, v):
+            return _doc('<IED name="R"><AccessPoint name="S1"><Server><LDevice inst="CFG">'
+                        f'<LN0 lnClass="LLN0" inst="" lnType="T"><DOI name="{"d" * n}">'
+                        + self._text("SEL_X", v) +
+                        '</DOI></LN0></LDevice></Server></AccessPoint></IED>')
+        (d,) = compare_privates(doc(MAX_PATH - 9, "1"), doc(MAX_PATH - 9, "2"), ied_a="R")
+        assert len(d.location) == MAX_PATH
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_PATH - 8, "1"), doc(MAX_PATH - 8, "1"), ied_a="R")
+
+    def test_a_block_at_its_byte_budget_is_read_and_one_byte_past_it_is_refused(self):
+        """The budget is the sum of name and value lengths: `V` is one."""
+        def doc(size):
+            return _doc('<IED name="R">' + self._text("SEL_X", "x" * (size - 1)) + "</IED>")
+        assert compare_privates(doc(MAX_BLOCK_BYTES), doc(MAX_BLOCK_BYTES), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_BLOCK_BYTES + 1), doc(2), ied_a="R")
+
+    def test_an_ied_at_its_byte_budget_is_read_and_one_byte_past_it_is_refused(self):
+        """Every block within its own budget, and the IED's blocks together
+        at, then just past, theirs."""
+        full, rest = divmod(MAX_TOTAL_BYTES, MAX_BLOCK_BYTES)
+        assert full >= 1 and rest + 2 <= MAX_BLOCK_BYTES   # the sizes below fit
+
+        def doc(extra):
+            sizes = [MAX_BLOCK_BYTES] * (full - 1) + [MAX_BLOCK_BYTES - 2, 2 + rest + extra]
+            assert sum(sizes) == MAX_TOTAL_BYTES + extra
+            blocks = "".join(self._text(f"SEL_T{i}", "x" * (n - 1))
+                             for i, n in enumerate(sizes))
+            return _doc(f'<IED name="R">{blocks}</IED>')
+        assert compare_privates(doc(0), doc(0), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(1), doc(0), ied_a="R")
+
+    def test_every_visited_element_counts_not_only_those_that_make_a_field(self):
+        """An empty element makes no field and costs a visit all the same."""
+        def doc(n):
+            return _doc('<IED name="R"><Private type="SEL_X">' + "<esel:E/>" * n
+                        + "</Private></IED>")
+        assert compare_privates(doc(MAX_BLOCK_ELEMENTS), doc(MAX_BLOCK_ELEMENTS), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_BLOCK_ELEMENTS + 1), doc(1), ied_a="R")
+
+    def test_an_ied_with_more_sel_blocks_than_the_limit_is_refused(self):
+        """Another vendor's blocks are not SEL's, and do not count."""
+        def doc(n):
+            return _doc('<IED name="R">' + '<Private type="SEL_X"/>' * n
+                        + '<Private type="Siemens-X"/>' * 5 + "</IED>")
+        assert compare_privates(doc(MAX_IED_BLOCKS), doc(MAX_IED_BLOCKS), ied_a="R") == ()
+        with pytest.raises(CidError):
+            compare_privates(doc(MAX_IED_BLOCKS + 1), doc(1), ied_a="R")
+
+    def test_a_chain_of_long_names_is_refused_before_its_paths_are_built(self, monkeypatch):
+        """The attack, scaled down: 60 levels of 100-character names with a
+        thousand leaves under them. The old reader built a 6 KB name for each
+        leaf; now nothing longer than `MAX_PATH` is ever built."""
+        longest = 0
+        flatten = sellib.cid._flatten
+
+        def spy(elements, out, prefix="", depth=1):
+            nonlocal longest
+            longest = max(longest, len(prefix))
+            return flatten(elements, out, prefix, depth)
+
+        monkeypatch.setattr(sellib.cid, "_flatten", spy)
+        tag = "n" * 100
+        body = f"<esel:{tag}>" * 60 + '<esel:x v="1"/>' * 1000 + f"</esel:{tag}>" * 60
+        doc = _doc(f'<IED name="R"><Private type="SEL_X">{body}</Private></IED>')
+        with pytest.raises(CidError):
+            compare_privates(doc, doc, ied_a="R")
+        assert longest <= MAX_PATH
+
+    def test_a_chain_of_long_names_above_many_blocks_is_refused_in_the_walk(self):
+        """The same chain in the IED, with SEL blocks under it: the walk would
+        build the long location once per block. 12 levels, so it is the path
+        limit and not the nesting one that refuses it."""
+        name = "d" * 100
+        sdis = f'<SDI name="{name}">' * 12 + '<Private type="SEL_X"/>' * 500 + "</SDI>" * 12
+        doc = _doc('<IED name="R"><AccessPoint name="S1"><Server><LDevice inst="CFG">'
+                   f'<LN0 lnClass="LLN0" inst="" lnType="T"><DOI name="d">{sdis}</DOI>'
+                   '</LN0></LDevice></Server></AccessPoint></IED>')
+        with pytest.raises(CidError):
+            compare_privates(doc, doc, ied_a="R")
 
 
 class TestRepeatedKeys:
