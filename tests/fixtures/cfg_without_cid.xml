@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Hand-written. A CFG.XML that declares setting classes but no IEC 61850
+     CID: the caller then probes /SETTINGS/ and / itself. Values invented. -->
+<IedDescription>
+   <NamePlate fid="SEL-751-R300-V0-Z100100-D20250101" config="000000"/>
+   <SettingClasses>
+      <SettingClass classLongName="Logic Settings" classShortName="L"
+                    classShortDesignator="L" classInstance="1"
+                    classFilename="SET_L1.TXT" classFilePath="\SETTINGS\" classFileVersion="001"/>
+   </SettingClasses>
+</IedDescription>

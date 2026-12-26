@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Hand-written. The shape a SEL-487E/401/411L serves as /CFG.XML: the CID
+     is declared under `classFilePath="\SETTINGS\"`. Every value is invented. -->
+<IedDescription>
+   <NamePlate fid="SEL-487E-5-R400-V0-Z100100-D20250101" config="000000"/>
+   <SettingClasses>
+      <SettingClass classLongName="IEC 61850 CID" classShortName="S"
+                    classShortDesignator="S" classInstance=""
+                    classFilename="SET_61850.CID" classFilePath="\SETTINGS\" classFileVersion="011"/>
+   </SettingClasses>
+</IedDescription>

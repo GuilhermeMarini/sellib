@@ -36,6 +36,7 @@ for relay in info.relays:
 | `sellib.selogic` | SELOGIC equations: parse, compare by equivalence, normalise settings |
 | `sellib.models` | per-model registries: block conventions, and valid Relay Word names |
 | `sellib.scl` | what an SCL/SCD holds that is SEL's: the `sAddr` `db:` grammar, GOOSE health bits, the bit → MMS item tables. The standard half is [`py61850`](https://github.com/GuilhermeMarini/py61850) |
+| `sellib.cid` | SEL's layer of comparing a relay's running CID with its IED in the SCD: inflate `SET_61850.CID`, find it through `CFG.XML`, read `sAddr`/`esel:datasrc`, compare SEL `Private` blocks, and sort short-address differences into remote-bit findings, proven LGOS/LSVS renumbering and the rest. Socket-free; the vendor-neutral compare is `py61850`'s |
 | `sellib.match` | cross-match an RDB's relays against an SCD's IEDs |
 | `sellib.dnp_profile` | SEL DNP3 device profile bundles |
 
